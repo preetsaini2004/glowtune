@@ -254,7 +254,17 @@ impl ThemeService {
 }
 
 /// Glow look from the theme + where/whether to glow from the user's settings.
+/// Game mode makes it cheaper: fewer frames, no particles.
 pub fn overlay_config(theme: &Theme, settings: &Settings) -> OverlayConfig {
+    let mut config = glow_look(theme, settings);
+    if crate::game_mode::is_active() {
+        config.max_fps = config.max_fps.min(crate::game_mode::GLOW_FPS);
+        config.particles = overlay::ParticleStyle::Off;
+    }
+    config
+}
+
+fn glow_look(theme: &Theme, settings: &Settings) -> OverlayConfig {
     let g = &theme.glow;
     OverlayConfig {
         enabled: settings.glow_enabled,

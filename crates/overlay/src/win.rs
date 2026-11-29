@@ -488,6 +488,8 @@ const FULLSCREEN_RECHECK: Duration = Duration::from_millis(500);
 /// push a topmost window under ordinary ones (it keeps the flag but sinks in
 /// the stack), and then the glow is only seen through the taskbar.
 const RAISE_EVERY: Duration = Duration::from_secs(2);
+/// See `crate::lit`.
+pub(crate) static LIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// See `crate::keep_below`: 0 = none.
 pub(crate) static KEEP_BELOW: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
@@ -882,6 +884,7 @@ impl ApplicationHandler<Cmd> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if !self.animating() {
+            LIT.store(false, std::sync::atomic::Ordering::Relaxed);
             self.set_shown(false);
             let dark_since = *self.dark_since.get_or_insert(now);
             let release_at = dark_since + deep_sleep_after();
@@ -927,6 +930,18 @@ impl ApplicationHandler<Cmd> for App {
         {
             self.update_fullscreen();
         }
+        // A full-screen app or game in front on every glowing screen: nothing
+        // to see, so no frames (and no beat capture, see `crate::lit`) until
+        // the next look.
+        if !self.monitors.is_empty() && self.monitors.iter().all(|m| m.covered) {
+            LIT.store(false, std::sync::atomic::Ordering::Relaxed);
+            self.last_tick = now;
+            self.next_frame = now;
+            let look_again = self.fullscreen_checked.unwrap_or(now) + FULLSCREEN_RECHECK;
+            event_loop.set_control_flow(ControlFlow::WaitUntil(look_again));
+            return;
+        }
+        LIT.store(true, std::sync::atomic::Ordering::Relaxed);
         if self.shown
             && self
                 .raised_at

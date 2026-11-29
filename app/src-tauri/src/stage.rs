@@ -5,6 +5,11 @@
 //! ```text
 //!  settings.stage_enabled ─► "stage" + optional "stage-<n>" windows (work area,
 //!                            always at the bottom of each screen’s window stack)
+//!  settings.stage_layer "wallpaper": instead, the whole screen in the desktop's
+//!                            wallpaper layer, under the icons (wallpaper_layer.rs):
+//!                            background, clock and lyrics only (?wallpaper=1), no
+//!                            clicks, not in the taskbar; re-attached if lost.
+//!                            "Move lyrics and clock" lifts it out until Done.
 //!  gate thread (only while open: every 1 s, ¼ s while asleep, and at once on
 //!  any foreground / minimize / move change anywhere on the desktop):
 //!     another window covers ≥ 85 % of that screen? ─► "stage-covered" event
@@ -19,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
@@ -36,6 +41,12 @@ const BACKGROUND: tauri::window::Color = tauri::window::Color(5, 4, 10, 255);
 
 /// Where window-change events wake the gate (set once, by `StageGate::start`).
 static WAKE: OnceLock<Sender<Msg>> = OnceLock::new();
+/// The open scene windows are in the wallpaper layer (the mode they were made for).
+static AS_WALLPAPER: AtomicBool = AtomicBool::new(false);
+/// Lifted out of the wallpaper layer to be arranged (until the page's Done).
+static ARRANGING: AtomicBool = AtomicBool::new(false);
+/// Lost its place in the wallpaper layer (Explorer restarted): try again this often.
+const REATTACH_EVERY: Duration = Duration::from_secs(3);
 
 fn is_stage(label: &str) -> bool {
     label == STAGE
@@ -61,7 +72,31 @@ fn selected_screens(names: &[Option<&str>], primary: Option<usize>, selection: &
 }
 
 /// Opens one scene per selected monitor (empty = main screen, "*" = all screens).
-pub fn show(app: &AppHandle, monitor: &str) -> tauri::Result<()> {
+pub fn show(app: &AppHandle, s: &crate::settings::Settings) -> tauri::Result<()> {
+    let monitor = s.stage_monitor.as_str();
+    // Native scene (beta): no web scene window at all. Uses `s`, not the
+    // stored settings: on a settings change they're applied before stored.
+    if crate::native_scene::wanted_for(s) && crate::native_scene::send_for(app, s, false) {
+        for (label, window) in app.webview_windows() {
+            if is_stage(&label) {
+                window.destroy()?;
+            }
+        }
+        if let Some(gate) = app.try_state::<StageGate>() {
+            let _ = gate.tx.send(Msg::Opened);
+        }
+        pause_other_wallpapers(false);
+        return Ok(());
+    }
+    native_ui::hide_scene();
+    let wallpaper = cfg!(windows) && s.stage_layer == "wallpaper";
+    // Switched between the two places: the open windows change in place
+    // (closing and making new ones raced: closing finishes later, after the
+    // old window had been reused, and took the scene away).
+    let switched = AS_WALLPAPER.swap(wallpaper, Ordering::Relaxed) != wallpaper;
+    if switched {
+        ARRANGING.store(false, Ordering::Relaxed);
+    }
     let monitors = app.available_monitors()?;
     let primary = app.primary_monitor()?;
     let primary = primary
@@ -80,10 +115,17 @@ pub fn show(app: &AppHandle, monitor: &str) -> tauri::Result<()> {
         } else {
             format!("stage-{i}")
         };
-        let window = match app.get_webview_window(&label) {
+        let existed = app.get_webview_window(&label);
+        let made_now = existed.is_none();
+        let window = match existed {
             Some(w) => w,
             None => {
-                let url = if i == 0 { "/stage" } else { "/stage?primary=0" };
+                let url = match (i == 0, wallpaper) {
+                    (true, false) => "/stage",
+                    (false, false) => "/stage?primary=0",
+                    (true, true) => "/stage?wallpaper=1",
+                    (false, true) => "/stage?primary=0&wallpaper=1",
+                };
                 let w = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
                     .title("Glowtune")
                     .decorations(false)
@@ -92,20 +134,22 @@ pub fn show(app: &AppHandle, monitor: &str) -> tauri::Result<()> {
                     // A real app: in the taskbar and Alt+Tab. Picking it brings the
                     // scene to the front; switching away sends it back behind
                     // everything as the wallpaper.
-                    .skip_taskbar(i != 0)
-                    .always_on_bottom(true)
+                    // (As the wallpaper: neither; it lives in the desktop.)
+                    .skip_taskbar(i != 0 || wallpaper)
+                    .always_on_bottom(!wallpaper)
                     .focused(false)
                     .visible(false)
                     .background_color(BACKGROUND)
                     .build()?;
                 #[cfg(windows)]
-                if i == 0 {
+                if i == 0 && !wallpaper {
                     crate::thumbbar::install(app, &w);
                 }
                 let handle = w.clone();
                 w.on_window_event(move |e| {
                     if let tauri::WindowEvent::Focused(focused) = e
                         && !handle.is_fullscreen().unwrap_or(false)
+                        && !AS_WALLPAPER.load(Ordering::Relaxed)
                     {
                         let _ = handle.set_always_on_bottom(!*focused);
                         if *focused {
@@ -128,6 +172,11 @@ pub fn show(app: &AppHandle, monitor: &str) -> tauri::Result<()> {
                 w
             }
         };
+        // (A window made just now already has the right page: reloading it
+        // before it had loaded left it blank, at every start as the wallpaper.)
+        if switched && !made_now {
+            switch_place(&window, i == 0, wallpaper, target)?;
+        }
         // Settings changed while full screen: keep it as it is unless its monitor changed.
         if window.is_fullscreen()? {
             if window
@@ -139,12 +188,31 @@ pub fn show(app: &AppHandle, monitor: &str) -> tauri::Result<()> {
             }
             set_fullscreen(app, &label, false)?;
         }
-        let area = target.work_area();
-        window.set_position(area.position)?;
-        window.set_size(area.size)?;
+        // As the wallpaper: the whole screen, like a real one (the taskbar is
+        // above it). If there's no desktop to go into, a window behind the others.
+        if ARRANGING.load(Ordering::Relaxed) && label == STAGE && wallpaper && !attached(&window) {
+            labels.push(label);
+            continue;
+        }
+        let in_desktop = wallpaper && attach(&window, target);
+        if !in_desktop {
+            if wallpaper {
+                window.set_always_on_bottom(true)?;
+            }
+            let area = target.work_area();
+            window.set_position(area.position)?;
+            window.set_size(area.size)?;
+        }
         window.show()?;
+        // Showing resets the window's style: into the desktop again.
+        if in_desktop {
+            attach(&window, target);
+        }
         labels.push(label);
     }
+    // Two live wallpapers at once would both use the graphics card: pause the
+    // other app while ours covers every screen.
+    pause_other_wallpapers(wallpaper && labels.len() == monitors.len());
     for (label, window) in app.webview_windows() {
         if is_stage(&label) && !labels.contains(&label) {
             window.destroy()?;
@@ -171,21 +239,26 @@ pub fn set_fullscreen(app: &AppHandle, label: &str, on: bool) -> tauri::Result<(
     // The window system's own borderless full screen: one step instead of a
     // visible move-then-resize. Not "always on top", so the edge glow stays above.
     if on {
+        detach(&w, &m);
         w.set_always_on_bottom(false)?;
         w.set_fullscreen(true)?;
         w.set_focus()?;
     } else {
         w.set_fullscreen(false)?;
-        let area = m.work_area();
-        w.set_position(area.position)?;
-        w.set_size(area.size)?;
-        w.set_always_on_bottom(true)?;
+        if !(AS_WALLPAPER.load(Ordering::Relaxed) && attach(&w, &m)) {
+            let area = m.work_area();
+            w.set_position(area.position)?;
+            w.set_size(area.size)?;
+            w.set_always_on_bottom(true)?;
+        }
     }
     let _ = app.emit_to(label, "stage-fullscreen", on);
     Ok(())
 }
 
 pub fn hide(app: &AppHandle) -> tauri::Result<()> {
+    native_ui::hide_scene();
+    pause_other_wallpapers(false);
     for (label, window) in app.webview_windows() {
         if is_stage(&label) {
             window.destroy()?;
@@ -240,6 +313,7 @@ impl StageGate {
                 let mut covered = HashMap::new();
                 let mut asleep: HashMap<String, bool> = HashMap::new();
                 let mut topology = String::new();
+                let mut last_reattach = Instant::now();
                 loop {
                     // Paused or playing, an open scene is watched: one window
                     // list a second costs nothing, and a sleeping scene must
@@ -283,7 +357,7 @@ impl StageGate {
                             // Window creation stays on this worker, never the Windows UI thread.
                             if let Some(s) = current
                                 && s.stage_enabled
-                                && let Err(e) = show(&app, &s.stage_monitor)
+                                && let Err(e) = show(&app, &s)
                             {
                                 eprintln!("stage monitor refresh: {e}");
                                 // Retry a transient monitor/window error on the next active tick.
@@ -294,6 +368,37 @@ impl StageGate {
                     let primary = app.primary_monitor().ok().flatten();
                     let mut main = false;
                     let windows = app.webview_windows();
+                    // Arranging a scene that's gone: nothing to wait for.
+                    if !windows.contains_key(STAGE) {
+                        ARRANGING.store(false, Ordering::Relaxed);
+                    }
+                    // As the wallpaper: an Explorer restart takes the desktop
+                    // (and our windows in it) away. Put the scene back.
+                    if open
+                        && AS_WALLPAPER.load(Ordering::Relaxed)
+                        && !ARRANGING.load(Ordering::Relaxed)
+                        && last_reattach.elapsed() >= REATTACH_EVERY
+                        && !crate::native_scene::wanted(&app)
+                    {
+                        let stages: Vec<_> = windows.iter().filter(|(l, _)| is_stage(l)).collect();
+                        let lost = stages.is_empty()
+                            || stages
+                                .iter()
+                                .any(|(_, w)| !w.is_fullscreen().unwrap_or(false) && !attached(w));
+                        let settings = app.state::<crate::AppSettings>();
+                        let current = settings.current.lock().ok().map(|s| s.clone());
+                        if lost
+                            && let Some(s) = current
+                            && s.stage_enabled
+                        {
+                            last_reattach = Instant::now();
+                            tracing::info!("desktop scene: back into the wallpaper layer");
+                            if let Err(e) = show(&app, &s) {
+                                tracing::warn!("desktop scene: {e}");
+                            }
+                            continue;
+                        }
+                    }
                     covered.retain(|label, _| windows.contains_key(label));
                     asleep.retain(|label, _| windows.contains_key(label));
                     for (label, window) in windows {
@@ -324,6 +429,16 @@ impl StageGate {
                                     .is_some_and(|m| m.position() == p.position())
                             });
                     }
+                    // Native scene: stand still while mostly covered. (It has
+                    // no lyrics yet, so the floating lyrics stay up.)
+                    #[cfg(windows)]
+                    if open
+                        && crate::native_scene::wanted(&app)
+                        && let Some(hwnd) = native_ui::scene_window()
+                    {
+                        let share = cover::coverage(hwnd);
+                        crate::native_scene::send(&app, share >= COVERED);
+                    }
                     if flag.swap(main, Ordering::Relaxed) != main
                         && let Some(g) = app.try_state::<crate::lyrics_gate::LyricsGate>()
                     {
@@ -337,6 +452,11 @@ impl StageGate {
 
     /// Play/pause: an open scene is watched either way; just look again now.
     pub fn playing(&self, _playing: bool) {
+        let _ = self.tx.send(Msg::Recheck);
+    }
+
+    /// A song or its colours changed: look again now (the native scene).
+    pub fn changed(&self) {
         let _ = self.tx.send(Msg::Recheck);
     }
 
@@ -645,6 +765,131 @@ mod cover {
         let total = ((area.right - area.left) as f64 * (area.bottom - area.top) as f64).max(1.0);
         w * h / total
     }
+}
+
+/// Into the desktop's wallpaper layer over the whole monitor (false = couldn't).
+#[cfg(windows)]
+fn attach(w: &tauri::WebviewWindow, m: &tauri::Monitor) -> bool {
+    let Ok(h) = w.hwnd() else {
+        return false;
+    };
+    crate::wallpaper_layer::attach(h.0 as isize, rect_of(m))
+}
+
+#[cfg(not(windows))]
+fn attach(_w: &tauri::WebviewWindow, _m: &tauri::Monitor) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn attached(w: &tauri::WebviewWindow) -> bool {
+    w.hwnd()
+        .is_ok_and(|h| crate::wallpaper_layer::is_attached(h.0 as isize))
+}
+
+#[cfg(not(windows))]
+fn attached(_w: &tauri::WebviewWindow) -> bool {
+    true
+}
+
+fn rect_of(m: &tauri::Monitor) -> [i32; 4] {
+    let (p, s) = (m.position(), m.size());
+    [p.x, p.y, s.width as i32, s.height as i32]
+}
+
+/// Out of the wallpaper layer, if it's in it, over monitor `m` (to be
+/// arranged, or for full screen).
+fn detach(w: &tauri::WebviewWindow, m: &tauri::Monitor) {
+    #[cfg(windows)]
+    if attached(w)
+        && let Ok(h) = w.hwnd()
+    {
+        crate::wallpaper_layer::detach(h.0 as isize, rect_of(m));
+    }
+    #[cfg(not(windows))]
+    let _ = (w, m);
+}
+
+/// An open scene window moves to the other place: out of the desktop (or
+/// readied for it; the caller attaches it), taskbar and stacking for that
+/// place, and its page reloaded for it (`?wallpaper=1`: fewer parts, its own layout).
+fn switch_place(
+    w: &tauri::WebviewWindow,
+    first: bool,
+    wallpaper: bool,
+    m: &tauri::Monitor,
+) -> tauri::Result<()> {
+    if !wallpaper {
+        detach(w, m);
+    }
+    w.set_skip_taskbar(!first || wallpaper)?;
+    w.set_always_on_bottom(!wallpaper)?;
+    let mut url = w.url()?;
+    // Still loading (about:blank): nothing to reload, it gets the page it was made with.
+    if url.scheme() == "about" {
+        return Ok(());
+    }
+    url.set_path("/stage");
+    url.set_query(match (first, wallpaper) {
+        (true, false) => None,
+        (false, false) => Some("primary=0"),
+        (true, true) => Some("wallpaper=1"),
+        (false, true) => Some("primary=0&wallpaper=1"),
+    });
+    w.navigate(url)
+}
+
+/// "Move lyrics and clock": the wallpaper scene comes out in front, with its
+/// layout editor on, until the page says it's done (`arranged`).
+pub fn arrange(app: &AppHandle) -> tauri::Result<()> {
+    let Some(w) = app.get_webview_window(STAGE) else {
+        return Ok(());
+    };
+    if !AS_WALLPAPER.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let Some(m) = w.current_monitor()?.or(app.primary_monitor()?) else {
+        return Ok(());
+    };
+    ARRANGING.store(true, Ordering::Relaxed);
+    tracing::info!("desktop scene: out of the wallpaper layer to be arranged");
+    detach(&w, &m);
+    w.set_always_on_bottom(false)?;
+    w.show()?;
+    raise(&w);
+    w.set_focus()?;
+    let _ = app.emit_to(STAGE, "stage-arrange", true);
+    Ok(())
+}
+
+/// The wallpaper scene is out in front being arranged.
+pub fn is_arranging() -> bool {
+    ARRANGING.load(Ordering::Relaxed)
+}
+
+/// The page's Done after `arrange`: back into the wallpaper layer.
+pub fn arranged(app: &AppHandle) -> tauri::Result<()> {
+    if !ARRANGING.swap(false, Ordering::Relaxed) {
+        return Ok(());
+    }
+    tracing::info!("desktop scene: arranged, back into the wallpaper layer");
+    let Some(w) = app.get_webview_window(STAGE) else {
+        return Ok(());
+    };
+    if AS_WALLPAPER.load(Ordering::Relaxed)
+        && let Some(m) = w.current_monitor()?.or(app.primary_monitor()?)
+        && !attach(&w, &m)
+    {
+        w.set_always_on_bottom(true)?;
+    }
+    Ok(())
+}
+
+fn pause_other_wallpapers(pause: bool) {
+    #[cfg(windows)]
+    crate::wallpaper_layer::pause_others(pause);
+    #[cfg(not(windows))]
+    let _ = pause;
 }
 
 /// Puts the scene at the top of the normal (not topmost) window stack.

@@ -7,6 +7,7 @@
   import { cubicOut } from "svelte/easing";
   import ColorWheel from "./ColorWheel.svelte";
   import SoundControls, { type SoundSettings } from "./SoundControls.svelte";
+  import { LYRICS, CLOCKS, WALLS } from "./sceneLooks";
 
   export type SceneSettings = Record<string, unknown> & {
     glowEnabled: boolean;
@@ -149,21 +150,6 @@
     }
   }
 
-  const LYRICS = [
-    { id: "flow", name: "Flow" },
-    { id: "bold", name: "Bold" },
-    { id: "karaoke", name: "Karaoke" },
-    { id: "outline", name: "Outline" },
-    { id: "sticker", name: "Sticker" },
-    { id: "stars", name: "Stars" },
-    { id: "depth", name: "Depth" },
-    { id: "rain", name: "Rain" },
-    { id: "orbit", name: "Orbit" },
-    { id: "shards", name: "Shards" },
-    { id: "code", name: "Code" },
-    { id: "melt", name: "Melt" },
-    { id: "tags", name: "Tags" },
-  ];
   // The glow's shape and particles live in the active theme: the menu reads
   // it, changes one field and saves it (finer controls stay in Settings).
   const GLOWS = [
@@ -223,22 +209,6 @@
     { id: "pill", name: "Pill" },
     { id: "islands", name: "Islands" },
     { id: "line", name: "Line" },
-  ];
-  const CLOCKS = [
-    { id: "outline", name: "Outline" },
-    { id: "solid", name: "Solid" },
-    { id: "minimal", name: "Minimal" },
-  ];
-  const WALLS = [
-    { id: "art", name: "Album art" },
-    { id: "video", name: "Music video" },
-    { id: "cover", name: "Cover" },
-    { id: "water", name: "Water" },
-    { id: "frost", name: "Frost" },
-    { id: "halftone", name: "Halftone" },
-    { id: "mosaic", name: "Mosaic" },
-    { id: "silk", name: "Silk" },
-    { id: "dots", name: "Dots" },
   ];
   const EXTRA = ["#ffb13d", "#3dffa8", "#a63dff"];
 

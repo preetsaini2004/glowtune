@@ -26,6 +26,39 @@
   const STYLES: Style[] = ["glass", "disc", "card", "pill", "lyric", "clear"];
   let style = $state<Style>("glass");
   const lyr = new LyricsFollower();
+  // Nothing playing: the last song, to pick up where you left off.
+  type Last = { title: string; artist: string; playsIn: string; artUrl: string | null; positionMs: number; durationMs: number | null };
+  let last = $state<Last | null>(null);
+  let resuming = $state("");
+  // "Something else": the service buttons in place of Resume.
+  let picking = $state(false);
+  $effect(() => {
+    if (np.track) {
+      resuming = "";
+      picking = false;
+      return;
+    }
+    invoke<Last | null>("last_played")
+      .then((l) => (last = l))
+      .catch(() => (last = null));
+  });
+  let resumeTimer: ReturnType<typeof setTimeout> | undefined;
+  async function resume() {
+    resuming = "Starting…";
+    clearTimeout(resumeTimer);
+    try {
+      resuming = await invoke<string>("resume_last");
+    } catch (e) {
+      resuming = String(e);
+    }
+    // Nothing started (signed out, the site changed): let it be tried again.
+    resumeTimer = setTimeout(() => {
+      if (!np.track) resuming = "Couldn't start it. Try again, or pick a service below.";
+      setTimeout(() => {
+        if (!np.track) resuming = "";
+      }, 6000);
+    }, 45000);
+  }
   // Volume: the speaker button opens a slider; the wheel works anywhere.
   const vol = new Volume();
   let volOpen = $state(false);
@@ -153,6 +186,12 @@
 
 <svelte:window onkeydown={keys} />
 
+{#snippet serviceButtons()}
+  {#each [["spotify", "Spotify", "Spotify"], ["apple-music", "Apple", "Apple Music"], ["youtube-music", "YouTube", "YouTube Music"], ["soundcloud", "SoundCloud", "SoundCloud"]] as [id, short, name] (id)}
+    <button class="chip" title={name} aria-label={`Open ${name}`} onclick={() => invoke("open_service", { service: id })}>{last ? short : name}</button>
+  {/each}
+{/snippet}
+
 {#snippet transport(big: boolean)}
   <button class="icon" aria-label="Previous" onclick={() => np.control("previous")}>
     <svg viewBox="0 0 24 24"><path d="M7 5.5v13M18.2 6.2 10 12l8.2 5.8z" /></svg>
@@ -184,7 +223,16 @@
   {#if style !== "glass"}
     {#if !track}
       <div class="alt-empty" data-tauri-drag-region>
-        <p class="title" data-tauri-drag-region>Nothing playing</p>
+        {#if last}
+          <div class="alt-resume">
+            <p class="title" title={`${last.title} · ${last.artist}`} data-tauri-drag-region>{last.title}</p>
+            <button class="resume-btn" onclick={resume} disabled={!!resuming} aria-label={`Resume ${last.title}`}>
+              <svg viewBox="0 0 24 24"><path d="M8 5.8v12.4L18.4 12z" /></svg>{resuming || "Resume"}
+            </button>
+          </div>
+        {:else}
+          <p class="title" data-tauri-drag-region>Nothing playing</p>
+        {/if}
       </div>
     {:else if style === "disc"}
       <!-- The cover is the record; the ring round it is the song so far. -->
@@ -326,16 +374,41 @@
       </button>
     </nav>
   {:else}
-    <div class="empty" data-tauri-drag-region>
-      <p class="title" data-tauri-drag-region>Nothing playing</p>
-      <p class="artist" data-tauri-drag-region>Play music anywhere and Glowtune follows it.</p>
-      <div class="services">
-        <button onclick={() => invoke("open_service", { service: "spotify" })}>Spotify</button>
-        <button onclick={() => invoke("open_service", { service: "apple-music" })}>Apple Music</button>
-        <button onclick={() => invoke("open_service", { service: "youtube-music" })}>YouTube Music</button>
-        <button onclick={() => invoke("open_service", { service: "soundcloud" })}>SoundCloud</button>
+    {#if last}
+      <!-- Pick up where you left off: laid out like the playing player. -->
+      <div class="art" data-tauri-drag-region>
+        {#if last.artUrl}
+          <img src={last.artUrl} alt="" draggable="false" />
+        {:else}
+          <div class="art-empty"></div>
+        {/if}
       </div>
-    </div>
+      <div class="meta last-meta" data-tauri-drag-region>
+        <p class="title" title={last.title} data-tauri-drag-region>{last.title}</p>
+        <p class="artist" title={`${last.artist} · ${last.playsIn}`} data-tauri-drag-region>
+          {resuming || [last.artist, last.positionMs > 10000 ? `${formatTime(last.positionMs)} in` : "", last.playsIn].filter(Boolean).join(" · ")}
+        </p>
+        <div class="last-row">
+          {#if picking}
+            {@render serviceButtons()}
+            <button class="chip-x" aria-label="Back" onclick={() => (picking = false)}>
+              <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" /></svg>
+            </button>
+          {:else}
+            <button class="resume-btn" onclick={resume} disabled={!!resuming}>
+              <svg viewBox="0 0 24 24"><path d="M8 5.8v12.4L18.4 12z" /></svg>Resume
+            </button>
+            <button class="chip" onclick={() => (picking = true)}>Something else</button>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <div class="empty" data-tauri-drag-region>
+        <p class="title" data-tauri-drag-region>Nothing playing</p>
+        <p class="artist" data-tauri-drag-region>Play music anywhere and Glowtune follows it.</p>
+        <div class="services">{@render serviceButtons()}</div>
+      </div>
+    {/if}
   {/if}
   {/if}
 
@@ -558,6 +631,97 @@
     white-space: normal;
     margin-top: 4px;
   }
+  /* Resume card: the meta column ends in a row of buttons, where the
+     playing player has its timeline. */
+  .last-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+    min-width: 0;
+  }
+  .chip,
+  .chip-x {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--hairline);
+    border-radius: 14px;
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: none;
+  }
+  .chip-x {
+    width: 28px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+  }
+  .chip-x svg {
+    width: 12px;
+    height: 12px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+  }
+  .chip:hover,
+  .chip-x:hover {
+    background: color-mix(in oklab, var(--c1) 25%, var(--surface));
+  }
+  .chip:focus-visible,
+  .chip-x:focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--c1) 70%, #fff);
+    outline-offset: 2px;
+  }
+  .resume-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 12px 0 9px;
+    border: 0;
+    border-radius: 15px;
+    background: color-mix(in oklab, var(--c1) 38%, rgba(255, 255, 255, 0.12));
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .resume-btn:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--c1) 55%, rgba(255, 255, 255, 0.14));
+  }
+  .resume-btn:disabled {
+    opacity: 0.7;
+    cursor: default;
+  }
+  .resume-btn:focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--c1) 70%, #fff);
+    outline-offset: 2px;
+  }
+  .resume-btn svg {
+    width: 14px;
+    height: 14px;
+    fill: currentColor;
+  }
+  .alt-resume {
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .alt-resume .title {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .services {
     display: flex;
     flex-wrap: wrap;
@@ -688,6 +852,16 @@
 
   /* Disc: the window's corners are see-through, so the volume sits inside
      the record, at the bottom of the circle. */
+  /* The window is round: its corners are cut away, so Change look and
+     Hide sit side by side inside the top of the circle. */
+  .s-disc .cycle {
+    top: 22px;
+    left: calc(50% - 28px);
+  }
+  .s-disc .close {
+    top: 22px;
+    right: calc(50% - 28px);
+  }
   .s-disc .vol {
     right: auto;
     left: 50%;

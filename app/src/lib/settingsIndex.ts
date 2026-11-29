@@ -18,6 +18,7 @@ export const SECTION_NAMES: Record<string, string> = {
   lyrics: "Lyrics",
   scene: "Desktop scene",
   glow: "Edge glow",
+  game: "Game mode",
   sound: "Sound",
   services: "Services",
   themes: "Themes",
@@ -33,7 +34,9 @@ export const SETTINGS: SettingEntry[] = [
   // Lyrics
   { section: "lyrics", name: "Lyrics on desktop", words: "floating lyrics show hide text words on off" },
   { section: "lyrics", name: "Desktop lyrics look", label: "Desktop look", words: "stars rain shards code melt style floating" },
+  { section: "lyrics", name: "Lighter desktop lyrics (beta)", words: "native lyrics memory ram light lighter beta browser floating desktop" },
   { section: "lyrics", name: "Show lyrics over full-screen games", label: "Show over full-screen games", words: "fullscreen game video on top" },
+  { section: "lyrics", name: "More lyrics sources", words: "netease kugou missing no lyrics not found sources find more places search" },
   { section: "lyrics", name: "Hide explicit words", words: "swear clean censor curse profanity explicit" },
   { section: "lyrics", name: "Move lyrics", label: "Position on screen", words: "drag place move reset position location" },
   { section: "lyrics", name: "Lyrics timing", label: "Timing for this song", words: "sync offset early late delay earlier later out of sync" },
@@ -45,6 +48,8 @@ export const SETTINGS: SettingEntry[] = [
   { section: "lyrics", name: "Lyrics style in the desktop scene", label: "Style in the desktop scene", words: "bold flow karaoke outline sticker stars depth rain orbit shards tags code melt" },
   // Desktop scene
   { section: "scene", name: "Desktop scene", words: "wallpaper background live stage full screen f11" },
+  { section: "scene", name: "Where it sits", words: "as your wallpaper behind icons desktop real wallpaper layer wallpaper engine lively behind your windows move lyrics and clock arrange wallpaper style lyrics style clock style background" },
+  { section: "scene", name: "Lighter desktop scene (preview)", words: "native scene memory ram light lighter beta preview browser wallpaper" },
   { section: "scene", name: "What the scene shows", label: "Show", words: "clock lyrics recent up next dock motion emoji beat pulse" },
   { section: "scene", name: "Scene screen", label: "Screen", words: "monitor display all screens second screen" },
   // Edge glow
@@ -52,6 +57,10 @@ export const SETTINGS: SettingEntry[] = [
   { section: "glow", name: "Hide glow over full-screen apps", label: "Hide over fullscreen apps and games", words: "fullscreen game hide glow" },
   { section: "glow", name: "Screens that glow", words: "monitor display screens" },
   // Sound
+  { section: "game", name: "Game mode", words: "gaming games lighter light fps performance lag cpu gpu turn on off now" },
+  { section: "game", name: "Turn on game mode by itself", label: "Turn on by itself when a game starts", words: "automatic auto detect game starts full screen fullscreen" },
+  { section: "game", name: "Game mode hotkey", label: "Ctrl + Alt + G", words: "shortcut hotkey keyboard tray menu ctrl alt g" },
+
   { section: "sound", name: "Equalizer", words: "eq bass treble presets sound audio" },
   { section: "sound", name: "Equalizer preamp", label: "Preamp", words: "gain loudness volume eq" },
   { section: "sound", name: "Between songs", words: "crossfade automix dj mix transition fade blend gapless" },
@@ -59,6 +68,9 @@ export const SETTINGS: SettingEntry[] = [
   { section: "sound", name: "Volume tip", label: "Between songs", words: "volume quiet loud slider" },
   // Services
   { section: "services", name: "Your music services", words: "spotify youtube music apple music soundcloud sign in login account" },
+  { section: "services", name: "Show on Discord", words: "discord rich presence status profile listening activity friends" },
+  { section: "services", name: "Discord album covers", label: "Album covers", words: "discord cover art picture image" },
+  { section: "services", name: "Get Glowtune button", words: "discord button link share friends" },
   { section: "services", name: "Block ads and trackers", words: "adblock ads advertisements skip" },
   // Themes (theme editor)
   { section: "themes", name: "Use the theme's colors", label: "Use the theme’s colors", words: "album art colors adaptive colours" },
@@ -96,9 +108,11 @@ export const SETTINGS: SettingEntry[] = [
   { section: "listening", name: "Listening stats", words: "stats wrapped top songs artists hours played history" },
   { section: "listening", name: "Keep listening history", words: "history log delete privacy" },
   // Hotkeys
+  { section: "keys", name: "Lighter pop-up (beta)", words: "native popup pop-up toast osd volume memory ram light lighter beta browser" },
   { section: "keys", name: "Hotkeys", words: "shortcuts keyboard keys ctrl alt play pause next volume presets sleep timer open settings lyrics timing earlier later sync reset" },
   // About
-  { section: "about", name: "Updates", words: "update new version upgrade check for updates release notes" },
+  { section: "about", name: "Replay the intro", words: "tutorial tour welcome intro walkthrough guide help start setup video" },
+  { section: "about", name: "Updates",words: "update new version upgrade check for updates release notes" },
   { section: "about", name: "Check for updates automatically", label: "Check automatically", words: "update auto" },
   { section: "about", name: "Report a bug", label: "Found a bug?", words: "bug report issue help contact" },
   // Feedback

@@ -65,7 +65,7 @@ const QUIET_RATIO: f32 = 0.02;
 /// Below this (about −80 dB) there is no sound at all, not a quiet intro.
 const SILENT_LEVEL: f32 = 1e-4;
 
-// ---- the DJ handover (Preet's #10/#11) -------------------------------------
+// ---- the DJ handover (the developer's #10/#11) -------------------------------------
 
 /// Beats in a handover blend.
 const HANDOVER_BEATS: usize = 16;
@@ -793,7 +793,7 @@ impl Player {
         }
     }
 
-    /// Starts the planned 16-beat handover (Preet's #11).
+    /// Starts the planned 16-beat handover (the developer's #11).
     fn start_handover(&mut self, plan: Plan) -> Frame {
         self.pending = None;
         self.drop_plan();

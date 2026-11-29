@@ -13,7 +13,8 @@
 | Recently played | Memory only | Shown on the desktop scene; forgotten when Glowtune closes |
 | Listening history (on by default; switch off or delete it in Settings → Listening) | `%APPDATA%\dev.preet.glowtune\listening.jsonl` | Song title, artist, app and how long it played, for your own stats page. Never sent anywhere. |
 | Lyric cards you make (Ctrl+Alt+C) | `Pictures\Glowtune\` | Pictures you asked for |
-| Scene presets | In your settings | The looks you save |
+| Scene presets, and the wallpaper's own layout and styles | In your settings and Glowtune's local storage | The looks you save |
+| Your last song (for Resume) | `%APPDATA%\dev.preet.glowtune\last-played.json` and its cover | The song, artist, app and where you were, so Play can pick it up again. Never sent anywhere. |
 
 **Your logins:** you sign in on the service's own page (Spotify, Apple, Google / YouTube, SoundCloud), inside Glowtune.
 - Glowtune doesn't read, store or send your password. The service's page handles it, as it would in a browser.
@@ -39,9 +40,12 @@
 | Where to | What is sent | Why |
 |---|---|---|
 | **lrclib.net** | Song title, artist, album and length | To find synced lyrics. LRCLIB is a free, open lyrics database. |
+| **music.163.com** (NetEase) and **lyrics.kugou.com** (KuGou), **only when LRCLIB has no synced lyrics** | Song title, artist and length | To find synced lyrics for more songs. |
 | **itunes.apple.com** | What you type in search; the playing song’s title and artist; your top songs on the Listening page | Search results, a large copy of the album cover, and covers for your stats |
 | The music service you open: **open.spotify.com**, **music.apple.com**, **music.youtube.com**, **soundcloud.com** (and SoundCloud's own API for autoplay suggestions) | Whatever that service's page sends | Same as using the service in a browser. Their own privacy policies apply. |
 | **youtube-nocookie.com** | The video being shown | Music-video backgrounds on the desktop scene. YouTube's privacy-enhanced mode. |
+| **Discord**, through the Discord app on your PC, **only if you turn on Show on Discord** (Settings › Services) | The song's title, artist and cover link, the app it plays in, and how far into the song you are | So your Discord profile shows what you're listening to. Discord's own privacy policy applies to what it shows. |
+| **api.deezer.com**, then **itunes.apple.com**, **only with Show on Discord on** | The playing song's title and artist | To find a cover picture Discord can show (it needs a web link, not the picture on your PC). |
 | **easylist.to**, **ublockorigin.github.io** | Nothing about you (a plain file download) | Up-to-date ad-block filter lists |
 | **github.com** (Glowtune's own releases page) | Nothing about you (a plain file download). Not in the Microsoft Store copy, which the Store updates. | To see if a new Glowtune version is out: when Glowtune starts and every 6 hours (switch off in Settings → About). If you press **Update now**, the new installer comes from the same place. |
 | **api.web3forms.com**, **only when you press Send** in Settings → Feedback | What you wrote (your name or nickname, kind, part of Glowtune, title, message, and for a review whether it may be shown on Glowtune's website), your email if you typed one, and, if "Include app info" is on: Glowtune's version and where it was installed from, your Windows version, which music app is playing, and which features are on (glow, desktop lyrics, scene, sound effects). Settings shows the exact list before you send. | So your message reaches the developer. Web3Forms passes it on by email. Never your songs, history or anything else. |
@@ -56,6 +60,10 @@ Ads are blocked only inside Glowtune's own windows. Glowtune doesn't change your
 
 ## Music from other apps
 Glowtune reads what's playing from Windows' media controls: the title, artist, album, cover and position that apps like Spotify or your browser already share with Windows. That information stays on your PC, except the lyrics lookup described above.
+
+## Other apps on your PC
+- **Wallpaper Engine and Lively Wallpaper:** while Glowtune's scene is your wallpaper on every screen, Glowtune asks them to pause through their own command-line controls, and to play again when it's done. Their settings aren't changed.
+- **Game mode** checks whether the window in front fills the screen. It doesn't look at what's in it.
 
 ## Delete everything
 1. Uninstall Glowtune: Windows Settings → Apps → Installed apps → Glowtune.

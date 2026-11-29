@@ -23,6 +23,22 @@ pub struct Settings {
     pub desktop_lyrics_style: String,
     /// Keep the desktop lyrics up over full-screen games and videos.
     pub lyrics_over_fullscreen: bool,
+    /// Game mode switches on by itself while a full-screen game is in front
+    /// (see `game_mode`). Off: only by hand (tray, Ctrl+Alt+G, Settings).
+    pub game_mode_auto: bool,
+    /// Also look for synced lyrics on NetEase and KuGou (and Spotify, for
+    /// songs played in Glowtune's Spotify window) when LRCLIB has none.
+    /// None = the default: on, except in the Microsoft Store copy (these
+    /// aren't official lyrics services). See `lyrics_service::more_enabled`.
+    pub more_lyrics_sources: Option<bool>,
+    /// Discord: "Listening to Glowtune" with the song on your profile (see
+    /// `discord`). Off by default: it tells your friends what you play.
+    pub discord_presence: bool,
+    /// Discord: a cover picture, found by song + artist on Apple's public
+    /// music search (Discord needs a link). Off = the Glowtune logo.
+    pub discord_covers: bool,
+    /// Discord: a "Get Glowtune" button on the card.
+    pub discord_button: bool,
     /// Mask swear words in displayed lyrics ("f***"); the audio is untouched.
     pub clean_lyrics: bool,
     /// Where you dragged the desktop lyrics (physical px, top-left); None = theme position.
@@ -50,6 +66,10 @@ pub struct Settings {
     pub stage_enabled: bool,
     /// Screen for the desktop scene (monitor name); empty = main, "*" = all screens.
     pub stage_monitor: String,
+    /// Where the scene sits: "window" (a window behind all the others, with
+    /// everything) or "wallpaper" (in the desktop's wallpaper layer, under the
+    /// icons: only the background, clock and lyrics; it can't be clicked).
+    pub stage_layer: String,
     /// What the desktop scene shows.
     pub stage_clock: bool,
     pub stage_lyrics: bool,
@@ -102,6 +122,16 @@ pub struct Settings {
     pub service_volume: f32,
     /// Global hotkeys (Ctrl+Alt+Space, arrows, 1..9...; see `hotkeys`).
     pub hotkeys: bool,
+    /// Draw the hotkey pop-up natively (no browser: ~20 MB while shown, released
+    /// 30 s later; the web one kept ~94 MB) instead of
+    /// the web window. Beta: off until approved side by side with the web one.
+    pub native_popup: bool,
+    /// Draw the desktop lyrics natively (no browser) for the Theme desktop
+    /// look. Beta: off until approved side by side with the web window.
+    pub native_lyrics: bool,
+    /// Draw the desktop scene natively (no browser). Beta preview: only
+    /// what's ported so far (the wall); off until approved.
+    pub native_scene: bool,
     /// Keep a private log of what you play, for Settings → Listening.
     pub listening_history: bool,
     /// Your saved scene looks (see `presets`), at most 9.
@@ -128,6 +158,17 @@ pub struct Settings {
     /// The Glowtune version last started, for the "What's new" card after an
     /// update (see `update::whats_new_on_start`). Set by Rust only.
     pub last_seen_version: String,
+    /// The welcome intro (see `welcome::on_start`): Some(false) = still to show
+    /// (a new install), Some(true) = shown. Missing (None) = settings from before
+    /// the intro existed, so not a new user: they get the What's new card
+    /// instead. Set by Rust only.
+    #[serde(default = "intro_unknown")]
+    pub intro_seen: Option<bool>,
+}
+
+/// `intro_seen` missing from a settings file: written before the intro existed.
+fn intro_unknown() -> Option<bool> {
+    None
 }
 
 impl Default for Settings {
@@ -138,6 +179,11 @@ impl Default for Settings {
             glow_monitors: Vec::new(),
             lyrics_on_desktop: true,
             lyrics_over_fullscreen: false,
+            game_mode_auto: true,
+            more_lyrics_sources: None,
+            discord_presence: false,
+            discord_covers: true,
+            discord_button: true,
             desktop_lyrics_style: "theme".to_string(),
             clean_lyrics: false,
             lyrics_position: None,
@@ -148,11 +194,13 @@ impl Default for Settings {
             player_style: "glass".to_string(),
             player_size: "m".to_string(),
             taskbar_player: "off".to_string(),
+            intro_seen: Some(false),
             active_theme: DEFAULT_THEME.to_string(),
             use_theme: true,
             disabled_themes: Vec::new(),
             stage_enabled: false,
             stage_monitor: String::new(),
+            stage_layer: "window".to_string(),
             stage_clock: true,
             stage_lyrics: true,
             stage_recent: true,
@@ -177,6 +225,9 @@ impl Default for Settings {
             crossfade_secs: 6.0,
             service_volume: 1.0,
             hotkeys: true,
+            native_popup: false,
+            native_lyrics: false,
+            native_scene: false,
             listening_history: true,
             scene_presets: Vec::new(),
             update_check: true,
@@ -265,6 +316,9 @@ impl Settings {
                 | "tags"
         ) {
             self.stage_lyrics_style = "bold".to_string();
+        }
+        if !matches!(self.stage_layer.as_str(), "window" | "wallpaper") {
+            self.stage_layer = "window".to_string();
         }
         if !matches!(
             self.stage_clock_style.as_str(),
@@ -403,6 +457,18 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intro_only_for_new_installs() {
+        // A file from before the intro existed: not a new user.
+        let old: Settings = serde_json::from_str(r#"{"lyricsOnDesktop": false}"#).unwrap();
+        assert_eq!(old.intro_seen, None);
+        // A new install starts with the intro still to show, and that survives a save.
+        assert_eq!(Settings::default().intro_seen, Some(false));
+        let saved = serde_json::to_string(&Settings::default()).unwrap();
+        let back: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(back.intro_seen, Some(false));
+    }
 
     #[test]
     fn old_files_with_glow_look_fields_still_load() {

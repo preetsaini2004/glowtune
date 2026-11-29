@@ -29,7 +29,7 @@ pub enum Move {
     EchoOut,
     /// High-pass the old song away, open a low-pass on the new one.
     FilterSweep,
-    /// Preet's #10: a 16-beat, bar-aligned EQ handover (see `Handover`).
+    /// The developer's #10: a 16-beat, bar-aligned EQ handover (see `Handover`).
     Handover,
 }
 
@@ -91,7 +91,7 @@ impl Bands {
     }
 }
 
-/// Preet's chosen transition (#10 in `new update plan/automix-proof`), over
+/// The developer's chosen transition (#10 in `new update plan/automix-proof`), over
 /// `len` frames = 16 beats of the old song, bar-aligned, beats locked:
 ///
 /// ```text

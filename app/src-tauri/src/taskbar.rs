@@ -8,7 +8,9 @@
 //! ```
 //! It's an ordinary topmost tool window placed over the taskbar's area (the
 //! taskbar itself is untouched). The taskbar raises itself when clicked, so
-//! while shown a light thread puts the strip back on top every second.
+//! while shown a light thread puts the strip back on top every second. While
+//! a full-screen game or video covers its screen, the taskbar is gone, so the
+//! strip steps aside too instead of sitting on top of the game.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -135,8 +137,16 @@ fn start(app: &AppHandle, w: &tauri::WebviewWindow) {
     let _ = std::thread::Builder::new()
         .name("glowtune-taskbar".into())
         .spawn(move || {
+            let mut stepped_aside = false;
             while shown.load(Ordering::SeqCst) {
-                raise(hwnd);
+                let covered = covered(hwnd);
+                if covered != stepped_aside {
+                    stepped_aside = covered;
+                    set_visible(hwnd, !covered);
+                }
+                if !covered {
+                    raise(hwnd);
+                }
                 std::thread::sleep(Duration::from_millis(1000));
             }
         });
@@ -189,3 +199,47 @@ fn raise(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn raise(_hwnd: isize) {}
+
+/// A full-screen app or game is in front on the strip's screen.
+#[cfg(windows)]
+fn covered(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let Some(origin) = overlay::fullscreen_screen() else {
+        return false;
+    };
+    // SAFETY: read-only monitor queries for our own window handle.
+    unsafe {
+        let monitor = MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info).as_bool()
+            && (info.rcMonitor.left, info.rcMonitor.top) == origin
+    }
+}
+
+#[cfg(not(windows))]
+fn covered(_hwnd: isize) -> bool {
+    false
+}
+
+/// Hides or shows the strip without taking focus.
+#[cfg(windows)]
+fn set_visible(hwnd: isize, on: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+    // SAFETY: shows or hides our own window handle.
+    unsafe {
+        let _ = ShowWindow(
+            HWND(hwnd as *mut _),
+            if on { SW_SHOWNOACTIVATE } else { SW_HIDE },
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_visible(_hwnd: isize, _on: bool) {}

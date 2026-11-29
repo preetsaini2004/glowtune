@@ -109,11 +109,20 @@ pub fn show(app: &AppHandle, service: Service) -> tauri::Result<()> {
 }
 
 /// Like [`show`], but lands on `url` (a page of that service, e.g. its search).
+/// Set for the next play that must not take the screen (a full-screen game
+/// is in front): the service window loads and plays hidden, the game keeps
+/// focus. Open it from the tray to see it. Taken (reset) by the next show.
+pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn show_at(app: &AppHandle, service: Service, url: Option<String>) -> tauri::Result<()> {
+    let quiet = QUIET.swap(false, std::sync::atomic::Ordering::SeqCst);
     if let Some(w) = app.get_webview_window(SERVICE) {
         if open_service(app) == Some(service) {
             if let Some(url) = url.as_deref().and_then(|u| u.parse().ok()) {
                 w.navigate(url)?;
+            }
+            if quiet {
+                return Ok(());
             }
             w.unminimize()?;
             w.show()?;
@@ -122,7 +131,7 @@ pub fn show_at(app: &AppHandle, service: Service, url: Option<String>) -> tauri:
         }
         w.destroy()?;
     }
-    match build(app, service, url.as_deref()) {
+    match build(app, service, url.as_deref(), quiet) {
         Err(e) if is_profile_busy(&e) => {
             // The previous webview's helper processes still hold the profile
             // for a moment after closing. Retry off the main thread.
@@ -131,7 +140,7 @@ pub fn show_at(app: &AppHandle, service: Service, url: Option<String>) -> tauri:
             std::thread::spawn(move || {
                 for attempt in 1..=6 {
                     std::thread::sleep(std::time::Duration::from_millis(250 * attempt));
-                    match build(&app, service, url.as_deref()) {
+                    match build(&app, service, url.as_deref(), quiet) {
                         Ok(()) => return,
                         Err(e) if is_profile_busy(&e) => continue,
                         Err(e) => {
@@ -161,7 +170,7 @@ fn is_profile_busy(e: &tauri::Error) -> bool {
         || text.contains("already exists")
 }
 
-fn build(app: &AppHandle, service: Service, start: Option<&str>) -> tauri::Result<()> {
+fn build(app: &AppHandle, service: Service, start: Option<&str>, quiet: bool) -> tauri::Result<()> {
     let url = start
         .and_then(|u| u.parse().ok())
         .unwrap_or_else(|| service.url().parse().expect("static service URL is valid"));
@@ -189,6 +198,8 @@ fn build(app: &AppHandle, service: Service, start: Option<&str>) -> tauri::Resul
         .inner_size(1120.0, 760.0)
         .min_inner_size(640.0, 480.0)
         .center()
+        .visible(!quiet)
+        .focused(!quiet)
         // Separate WebView2 profile per service: cookies/logins persist and
         // never mix between services.
         .data_directory(profile)
@@ -197,6 +208,14 @@ fn build(app: &AppHandle, service: Service, start: Option<&str>) -> tauri::Resul
         .initialization_script(INPUT_TRACKER)
         // Fast fill for the blend's delay (see media_rate.js and sound.rs).
         .initialization_script(MEDIA_RATE)
+        // Spotify's own lyrics for songs LRCLIB lacks (see spotify_lyrics).
+        .initialization_script(
+            if crate::spotify_lyrics::ENABLED && crate::lyrics_service::more_enabled(app) {
+                crate::spotify_lyrics::AUTH_SCRIPT
+            } else {
+                ""
+            },
+        )
         .on_new_window(move |url, _| popup(service, &url))
         .on_page_load(move |w, payload| {
             if payload.event() != PageLoadEvent::Finished {
@@ -764,6 +783,29 @@ fn web_player_script(service: Service, action: &str, value: f64) -> Option<Strin
 /// Windows media controls don't reliably reach a web player inside a WebView,
 /// so for music playing in a service window this is the dependable path.
 /// Returns true if the page had the button.
+/// The song the service window's player shows (playing or paused), from the
+/// page's media info or its player bar. None if it can't be read.
+pub async fn page_title(app: &AppHandle) -> Option<String> {
+    let window = app.get_webview_window(SERVICE)?;
+    let js = r#"(() => {
+  const m = navigator.mediaSession?.metadata?.title;
+  if (m) return m;
+  const el = document.querySelector('[data-testid^="now-playing-widget"] [data-testid="context-item-link"], [data-testid^="now-playing-widget"] [data-testid="context-item-info-title"], ytmusic-player-bar .title, .playbackSoundBadge__titleLink');
+  return (el?.getAttribute('title') || el?.textContent || '').trim();
+})()"#;
+    let (tx, rx) = std::sync::mpsc::channel();
+    run_script(&window, js.into(), tx).ok()?;
+    let out = tauri::async_runtime::spawn_blocking(move || {
+        rx.recv_timeout(std::time::Duration::from_millis(1500)).ok()
+    })
+    .await
+    .ok()
+    .flatten()?;
+    serde_json::from_str::<String>(&out)
+        .ok()
+        .filter(|t| !t.is_empty())
+}
+
 pub async fn web_transport(app: &AppHandle, action: &str) -> bool {
     let (Some(window), Some(service)) = (app.get_webview_window(SERVICE), open_service(app)) else {
         return false;

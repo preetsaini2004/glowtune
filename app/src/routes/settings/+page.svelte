@@ -24,6 +24,11 @@
     glowMonitors: string[];
     lyricsOnDesktop: boolean;
     lyricsOverFullscreen: boolean;
+    gameModeAuto: boolean;
+    moreLyricsSources: boolean | null;
+    discordPresence: boolean;
+    discordCovers: boolean;
+    discordButton: boolean;
     desktopLyricsStyle: string;
     cleanLyrics: boolean;
     playerOnTop: boolean;
@@ -35,6 +40,7 @@
     activeTheme: string;
     stageEnabled: boolean;
     stageMonitor: string;
+    stageLayer: string;
     stageClock: boolean;
     stageLyrics: boolean;
     stageRecent: boolean;
@@ -43,6 +49,9 @@
     stageEmoji: boolean;
     stageLyricsStyle: string;
     hotkeys: boolean;
+    nativePopup: boolean;
+    nativeLyrics: boolean;
+    nativeScene: boolean;
     listeningHistory: boolean;
     updateCheck: boolean;
     lyricsMotion: string;
@@ -63,14 +72,15 @@
   };
   type Range = "week" | "month" | "year" | "all";
   type Monitor = { name: string; primary: boolean; width: number; height: number };
-  type LyricsInfo = { status: string; offsetMs: number; lines?: { timeMs: number; text: string }[] };
-  type SectionId = "lyrics" | "scene" | "glow" | "sound" | "services" | "themes" | "store" | "player" | "listening" | "keys" | "feedback" | "about";
+  type LyricsInfo = { status: string; offsetMs: number; source?: string; lines?: { timeMs: number; text: string }[] };
+  type SectionId = "lyrics" | "scene" | "glow" | "game" | "sound" | "services" | "themes" | "store" | "player" | "listening" | "keys" | "feedback" | "about";
   type Hotkey = { keys: string; label: string; ok: boolean; note: string | null };
 
   const SECTIONS: { id: SectionId; name: string; icon: string; words: string }[] = [
     { id: "lyrics", name: "Lyrics", icon: "M4 6h16M4 12h10M4 18h13", words: "lyrics desktop timing sync offset style karaoke flow animation rise still position top middle bottom size font" },
     { id: "scene", name: "Desktop scene", icon: "M3 5h18v12H3zM8 21h8M12 17v4", words: "desktop scene wallpaper clock full screen recently played background motion" },
     { id: "glow", name: "Edge glow", icon: "M4 4h16v16H4zM8 8h8v8H8z", words: "glow edge light screens monitors fullscreen games" },
+    { id: "game", name: "Game mode", icon: "M7 8h10a5 5 0 0 1 0 10c-1.6 0-2.4-1-3.2-2h-3.6c-.8 1-1.6 2-3.2 2a5 5 0 0 1 0-10zM8 11v4M6 13h4M15.5 12.5h.01M17.5 14.5h.01", words: "game mode gaming games fps performance light lighter full screen fullscreen cpu gpu lag" },
     { id: "sound", name: "Sound", icon: "M4 9v6M8 5v14M12 8v8M16 4v16M20 10v4", words: "sound equalizer eq bass treble presets crossfade automix blend audio effects" },
     { id: "services", name: "Services", icon: "M5 12a7 7 0 0 1 14 0M8 12a4 4 0 0 1 8 0M12 12v8", words: "services spotify apple music youtube soundcloud login sign in ads block" },
     { id: "themes", name: "Themes", icon: "M12 3a9 9 0 1 0 0 18c1 0 1.5-.8 1.5-1.6 0-1.2-1-1.4-1-2.4 0-.8.7-1.5 1.5-1.5H16a5 5 0 0 0 5-5c0-4.1-4-7.5-9-7.5z", words: "themes colors appearance fonts glass corners import export" },
@@ -196,6 +206,11 @@
   const palette = $derived(np.palette);
   const current = $derived(SECTIONS.find((x) => x.id === section)!);
 
+  // Game mode is on right now (by itself or by hand).
+  let gameOn = $state(false);
+  // This build knows its Discord application (else the card is hidden).
+  let discordReady = $state(false);
+
   onMount(() => {
     const tab = new URLSearchParams(location.search).get("tab");
     if (tab === "theme") section = "themes";
@@ -213,6 +228,9 @@
     const unHint = listen<{ reason: string; text: string } | null>("lyrics-hint", (e) => (lyricsHint = e.payload));
     // The tray and the desktop scene change settings too: stay in sync.
     const unSettings = listen<Settings>("settings", (e) => (s = e.payload));
+    invoke<boolean>("game_mode").then((on) => (gameOn = on)).catch(() => {});
+    invoke<boolean>("discord_ready").then((on) => (discordReady = on)).catch(() => {});
+    const unGame = listen<boolean>("game-mode", (e) => (gameOn = e.payload));
     const unTab = listen<string>("settings-tab", (e) => {
       const tab = e.payload === "theme" ? "themes" : e.payload;
       if (SECTIONS.some((x) => x.id === tab)) {
@@ -224,6 +242,7 @@
       un.then((f) => f());
       unHint.then((f) => f());
       unSettings.then((f) => f());
+      unGame.then((f) => f());
       unTab.then((f) => f());
     };
   });
@@ -431,7 +450,7 @@
                 <h3>Lyrics on desktop</h3>
                 <p class="hint">
                   {#if lyricsHint && lyricsHint.reason !== "plain" && lyricsHint.reason !== "none" && lyricsHint.reason !== "instrumental"}<span class="why">{lyricsHint.text}</span>
-                  {:else if lyrics.status === "synced"}Synced lyrics found for this song.
+                  {:else if lyrics.status === "synced"}Synced lyrics found for this song{lyrics.source ? `, from ${lyrics.source}` : ""}.
                   {:else if lyrics.status === "loading"}Looking up lyrics…
                   {:else if lyrics.status === "instrumental"}This song is instrumental.
                   {:else if lyrics.status === "plain"}Only unsynced lyrics exist for this song.
@@ -465,6 +484,17 @@
             </div>
             <div class="row">
               <div>
+                <h3>Lighter desktop lyrics (beta)</h3>
+                <p class="hint">Draws the Theme look without a browser, so it needs far less memory. Turn it off if it looks wrong.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" bind:checked={s.nativeLyrics} onchange={commit} />
+                <span aria-hidden="true"></span>
+                <span class="sr">Lighter desktop lyrics (beta)</span>
+              </label>
+            </div>
+            <div class="row">
+              <div>
                 <h3>Show over full-screen games</h3>
                 <p class="hint">Keeps the lyrics up while a game or video fills the screen. Works with borderless or windowed full screen.</p>
               </div>
@@ -472,6 +502,24 @@
                 <input type="checkbox" bind:checked={s.lyricsOverFullscreen} onchange={commit} />
                 <span aria-hidden="true"></span>
                 <span class="sr">Show lyrics over full-screen games</span>
+              </label>
+            </div>
+            <div class="row">
+              <div>
+                <h3>More lyrics sources</h3>
+                <p class="hint">When LRCLIB has no synced lyrics, also look on NetEase and KuGou. They get the song's name and artist, nothing else. These aren't official lyrics services, so now and then a song may get the wrong lyrics or timing. The timing buttons below fix the timing.</p>
+              </div>
+              <label class="switch">
+                <input
+                  type="checkbox"
+                  checked={s.moreLyricsSources ?? updates.view?.channel !== "store"}
+                  onchange={(e) => {
+                    if (s) s.moreLyricsSources = e.currentTarget.checked;
+                    commit();
+                  }}
+                />
+                <span aria-hidden="true"></span>
+                <span class="sr">More lyrics sources</span>
               </label>
             </div>
             <div class="row">
@@ -641,6 +689,46 @@
               </label>
             </div>
           </div>
+          <fieldset class="card" disabled={!s.stageEnabled || s.nativeScene}>
+            <h3>Where it sits</h3>
+            {#each [
+              { id: "window", label: "Behind your windows", hint: "Everything: the dock, search, recently played, up next. It's in the taskbar and Alt+Tab." },
+              { id: "wallpaper", label: "As your wallpaper", hint: "Behind your desktop icons, like a real wallpaper: the background, clock and lyrics. It can't be clicked, so use the mini player, the tray or hotkeys." },
+            ] as row}
+              <label class="check two">
+                <input
+                  type="radio"
+                  name="stage-layer"
+                  checked={s.stageLayer === row.id}
+                  onchange={() => {
+                    if (s) s.stageLayer = row.id;
+                    commit();
+                  }}
+                />
+                <span>{row.label}<small class="hint">{row.hint}</small></span>
+              </label>
+            {/each}
+            {#if s.stageLayer === "wallpaper"}
+              <div class="row">
+                <p class="hint">The wallpaper keeps its own layout and styles, apart from the normal scene's. To move the lyrics and clock, or change their style and the background, the scene comes to the front for a moment; press Done when you're finished. Ctrl+Alt+E does the same, and Ctrl+Alt+W switches between the two places.</p>
+                <button class="open" onclick={() => invoke("stage_arrange")}>Edit the wallpaper</button>
+              </div>
+              <p class="hint">For the cleanest look, hide your desktop icons: right-click the desktop, View, Show desktop icons. Wallpaper Engine and Lively pause while the scene covers every screen.</p>
+            {/if}
+          </fieldset>
+          <div class="card">
+            <div class="row">
+              <div>
+                <h3>Lighter desktop scene (preview)</h3>
+                <p class="hint">Draws the scene without a browser, so it needs far less memory. Early preview: only the Album art and Cover wallpapers so far, without the clock, lyrics or dock yet.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" bind:checked={s.nativeScene} onchange={commit} disabled={!s.stageEnabled} />
+                <span aria-hidden="true"></span>
+                <span class="sr">Lighter desktop scene (preview)</span>
+              </label>
+            </div>
+          </div>
           <fieldset class="card" disabled={!s.stageEnabled}>
             <h3>Show</h3>
             {#each [
@@ -715,6 +803,33 @@
               {/each}
             {/if}
           </fieldset>
+        {:else if section === "game"}
+          <div class="card">
+            <div class="row">
+              <div>
+                <h3>Game mode</h3>
+                <p class="hint">While a full-screen game is in front, Glowtune goes light so the game gets the power. The edge glow runs slower without particles, desktop lyrics switch to a simple look, and the taskbar player steps aside. The music keeps playing.</p>
+                <p class="hint game-now" class:on={gameOn}>{gameOn ? "Game mode is on right now." : "Game mode is off right now."}</p>
+              </div>
+              <button class="open" onclick={() => invoke("set_game_mode", { on: !gameOn })}>{gameOn ? "Turn off" : "Turn on"}</button>
+            </div>
+            <div class="row">
+              <div>
+                <h3>Turn on by itself when a game starts</h3>
+                <p class="hint">It turns off again a few seconds after you leave the game. Off: game mode only starts when you turn it on.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" bind:checked={s.gameModeAuto} onchange={commit} />
+                <span aria-hidden="true"></span>
+                <span class="sr">Turn on game mode by itself when a game starts</span>
+              </label>
+            </div>
+            <p class="hint">Turn it on or off any time with Ctrl+Alt+G, even in a game, or from Game mode in the tray menu.</p>
+          </div>
+          <div class="card">
+            <h3>Over games</h3>
+            <p class="hint">Desktop lyrics hide during full-screen games unless you keep them on in Lyrics → Show over full-screen games. The edge glow hides too unless you turn that off in Edge glow. Game mode keeps whatever stays on screen light.</p>
+          </div>
         {:else if section === "sound"}
           <div class="card">
             <div class="row">
@@ -793,6 +908,31 @@
               </label>
             </div>
           </div>
+          {#if discordReady}
+            <div class="card">
+              <div class="row">
+                <div>
+                  <h3>Show on Discord</h3>
+                  <p class="hint">Your Discord profile says Listening to Glowtune, with the song, the artist and how far in you are, for music from any app. Needs the Discord app open on this PC. It goes away when you pause.</p>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" bind:checked={s.discordPresence} onchange={commit} />
+                  <span aria-hidden="true"></span>
+                  <span class="sr">Show on Discord</span>
+                </label>
+              </div>
+              <fieldset class="sub-options" disabled={!s.discordPresence}>
+                <label class="check">
+                  <input type="checkbox" bind:checked={s.discordCovers} onchange={commit} />
+                  <span>Album covers (looked up by song and artist on Apple's music search)</span>
+                </label>
+                <label class="check">
+                  <input type="checkbox" bind:checked={s.discordButton} onchange={commit} />
+                  <span>A Get Glowtune button for your friends</span>
+                </label>
+              </fieldset>
+            </div>
+          {/if}
         {:else if section === "player"}
           <div class="card">
             <h3>Size</h3>
@@ -955,6 +1095,17 @@
                 <span class="sr">Hotkeys</span>
               </label>
             </div>
+            <div class="row">
+              <div>
+                <h3>Lighter pop-up (beta)</h3>
+                <p class="hint">Draws the volume and hotkey pop-up without a browser, so it needs far less memory. Turn it off if it looks wrong.</p>
+              </div>
+              <label class="switch">
+                <input type="checkbox" bind:checked={s.nativePopup} onchange={commit} />
+                <span aria-hidden="true"></span>
+                <span class="sr">Lighter pop-up (beta)</span>
+              </label>
+            </div>
           </div>
           <div class="card keys" class:muted={!s.hotkeys}>
             <ul>
@@ -989,6 +1140,15 @@
             <p class="big">Glowtune</p>
             <p class="hint">Version {version || "…"}</p>
             <p class="hint">Follows whatever you play, lights your screen in its colors, and shows the lyrics. Lyrics from LRCLIB; artwork from the iTunes catalog.</p>
+          </div>
+          <div class="card">
+            <div class="row">
+              <div>
+                <h3>Replay the intro</h3>
+                <p class="hint">The welcome video and the hands-on tour of Glowtune, full screen.</p>
+              </div>
+              <button class="open" onclick={() => invoke("open_welcome")}>Replay</button>
+            </div>
           </div>
           {@const u = updates.view}
           {#if u?.channel === "store"}
@@ -1320,6 +1480,14 @@
   fieldset:disabled {
     opacity: 0.4;
   }
+  .sub-options {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    display: grid;
+    gap: 8px;
+    transition: opacity 200ms ease;
+  }
   .row {
     display: flex;
     align-items: center;
@@ -1559,6 +1727,13 @@
     align-items: center;
     gap: 3px;
   }
+  .game-now {
+    margin-top: 8px;
+    font-weight: 600;
+  }
+  .game-now.on {
+    color: color-mix(in oklab, var(--c1) 70%, #fff);
+  }
   .keys .plus {
     font-size: 11px;
     color: var(--ink-faint);
@@ -1590,6 +1765,16 @@
     height: 16px;
     margin: 0;
     accent-color: var(--c1);
+  }
+  .check.two {
+    align-items: flex-start;
+  }
+  .check.two input {
+    margin-top: 2px;
+  }
+  .check.two small {
+    display: block;
+    margin-top: 2px;
   }
   .chips {
     display: flex;

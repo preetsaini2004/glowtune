@@ -12,6 +12,8 @@ pub mod local;
 pub mod lrc;
 /// Asynchronous LRCLIB requests and result selection.
 pub mod lrclib;
+/// NetEase and KuGou, for songs LRCLIB has no synced lyrics for.
+pub mod more;
 
 pub use cache::{CacheEntry, CachedLyrics, LyricsCache};
 pub use clean::{Query, clean_query};
@@ -19,6 +21,7 @@ pub use clock::SyncClock;
 pub use local::find_local_lrc;
 pub use lrc::{Line, Lyrics};
 pub use lrclib::{LrclibClient, LrclibRecord, pick_best};
+pub use more::{Found, MoreSources};
 
 /// Errors from fetching or storing lyrics.
 #[derive(Debug, thiserror::Error)]

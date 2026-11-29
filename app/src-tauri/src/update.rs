@@ -520,9 +520,11 @@ pub fn update_details(app: AppHandle) -> Result<(), String> {
     crate::show_settings_tab(&app, "about").map_err(|e| e.to_string())
 }
 
+/// Closes the update card for good: a hidden web window would keep the
+/// browser processes alive (~100 MB) until Glowtune quits.
 fn hide_popup(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(POPUP) {
-        let _ = w.hide();
+        let _ = w.destroy();
     }
 }
 
@@ -571,8 +573,8 @@ pub fn whats_new_on_start(app: &AppHandle, had_settings: bool) {
         .name("glowtune-whats-new".into())
         .spawn(move || {
             std::thread::sleep(WHATS_NEW_AFTER);
-            // Never over a full-screen game: wait until it's gone.
-            while overlay::fullscreen_screen().is_some() {
+            // Never over a full-screen game or the welcome intro: wait until it's gone.
+            while overlay::fullscreen_screen().is_some() || crate::welcome::is_open(&app) {
                 std::thread::sleep(COVERED_RETRY);
             }
             match corner_card(

@@ -250,6 +250,19 @@ pub fn keep_below(hwnd: Option<isize>) {
     let _ = hwnd;
 }
 
+/// True while the glow is on screen somewhere: playing, switched on, and not
+/// every glowing screen behind a full-screen app. Beat capture runs only then.
+pub fn lit() -> bool {
+    #[cfg(windows)]
+    {
+        win::LIT.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Top-left corner (physical pixels) of the screen where a fullscreen app or
 /// game is in front right now, if any. Cheap; safe to call from any thread.
 pub fn fullscreen_screen() -> Option<(i32, i32)> {

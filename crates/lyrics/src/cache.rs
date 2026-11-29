@@ -14,7 +14,7 @@ const NEGATIVE_TTL: u64 = 7 * 24 * 60 * 60;
 /// Misses found before this moment are tried again at once: the search got
 /// better then (channel names as artists, a title-only last try). Move it
 /// forward whenever the search improves.
-const SEARCH_IMPROVED_UNIX: u64 = 1794547125;
+const SEARCH_IMPROVED_UNIX: u64 = 1795902274; // NetEase, KuGou, Spotify
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Cached lyrics text or the outcome of a lyrics lookup.

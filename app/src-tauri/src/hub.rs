@@ -640,6 +640,15 @@ impl Hub {
                 if let Some(gate) = self.app.try_state::<crate::stage::StageGate>() {
                     gate.playing(playing);
                 }
+                if let Some(g) = self.app.try_state::<crate::game_mode::GameMode>() {
+                    g.playing(playing);
+                }
+                if let Some(d) = self.app.try_state::<crate::discord::Discord>() {
+                    d.playing(playing);
+                }
+                if let Some(r) = self.app.try_state::<crate::resume::Resume>() {
+                    r.playing(playing);
+                }
                 if let Some(g) = &self.glow {
                     g.on_playing(playing);
                 }
@@ -724,6 +733,13 @@ impl Hub {
             self.remember(t);
         }
         let _ = self.app.emit("np-track", track);
+        // New colors for the native desktop lyrics and scene.
+        if let Some(gate) = self.app.try_state::<crate::lyrics_gate::LyricsGate>() {
+            gate.changed();
+        }
+        if let Some(gate) = self.app.try_state::<crate::stage::StageGate>() {
+            gate.changed();
+        }
     }
 
     /// Keeps the "recently played" list: newest first, one entry per song.
@@ -794,6 +810,10 @@ fn send_playback(app: &AppHandle, playback: PlaybackView) {
         *last = Some(heard.clone());
     }
     let _ = app.emit("np-playback", heard);
+    // Native desktop lyrics follow the same clock.
+    if let Some(gate) = app.try_state::<crate::lyrics_gate::LyricsGate>() {
+        gate.changed();
+    }
 }
 
 /// What a held song change still has to show once it's heard. The switch's

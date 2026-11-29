@@ -20,7 +20,11 @@
   // Settings → Lyrics → Desktop look: the theme's own (rise / static /
   // karaoke, below) or the scene's Stars or Rain.
   const LOOKS = ["stars", "rain", "shards", "code", "melt"] as const;
-  let look = $state<"theme" | (typeof LOOKS)[number]>("theme");
+  let chosenLook = $state<"theme" | (typeof LOOKS)[number]>("theme");
+  // Game mode: the theme's own look, and Rise instead of the karaoke fill
+  // (these are usually drawn natively then; this page is the fallback).
+  let game = $state(false);
+  const look = $derived(game ? "theme" : chosenLook);
   let emojiOn = $state(true);
   const lyr = new LyricsFollower();
   $effect(() => {
@@ -45,7 +49,8 @@
   let plans = 0;
   let plan = $state(0);
 
-  const style = $derived(theme.theme?.lyrics.style ?? "rise");
+  const themeStyle = $derived(theme.theme?.lyrics.style ?? "rise");
+  const style = $derived(game && themeStyle === "karaoke" ? "rise" : themeStyle);
   const position = $derived(theme.theme?.lyrics.position ?? "bottom-center");
   // Rise: lines travel up. Static: plain swap. Karaoke: quick fade, the fill does the work.
   const enter = $derived(style === "rise" ? { y: 46, duration: 520, easing: cubicOut } : { y: 0, duration: style === "static" ? 0 : 160 });
@@ -124,11 +129,13 @@
     type S = { desktopLyricsStyle?: string; stageEmoji?: boolean };
     const take = (s: S) => {
       const v = s.desktopLyricsStyle;
-      look = LOOKS.includes(v as (typeof LOOKS)[number]) ? (v as (typeof LOOKS)[number]) : "theme";
+      chosenLook = LOOKS.includes(v as (typeof LOOKS)[number]) ? (v as (typeof LOOKS)[number]) : "theme";
       emojiOn = s.stageEmoji ?? true;
     };
     invoke<S>("get_settings").then(take).catch(() => {});
     const unSettings = listen<S>("settings", (e) => take(e.payload));
+    invoke<boolean>("game_mode").then((on) => (game = on)).catch(() => {});
+    const unGame = listen<boolean>("game-mode", (e) => (game = e.payload));
     const stopLyr = lyr.start();
     const unCard = listen<string>("make-lyric-card", (e) => {
       if (e.payload === getCurrentWindow().label) makeCard();
@@ -136,12 +143,22 @@
     const unMove = listen<boolean>("lyrics-move", (e) => (moving = e.payload));
     np.start();
     const unlisten = listen<LyricsState>("lyrics", (e) => (lyrics = e.payload));
-    invoke<LyricsState>("get_lyrics").then((l) => (lyrics = l)).catch(() => {});
+    invoke<LyricsState>("get_lyrics")
+      .then((l) => {
+        lyrics = l;
+        // Opened hidden to draw a card for the native lyrics (Ctrl+Alt+C).
+        return invoke<boolean>("take_card_request");
+      })
+      .then((card) => {
+        if (card) setTimeout(makeCard, 600);
+      })
+      .catch(() => {});
     return () => {
       clearTimeout(timer);
       unlisten.then((f) => f());
       unMove.then((f) => f());
       unSettings.then((f) => f());
+      unGame.then((f) => f());
       unCard.then((f) => f());
       stopLyr();
     };

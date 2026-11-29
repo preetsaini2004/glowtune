@@ -8,6 +8,9 @@
 //!  Ctrl+Alt+S      sleep timer (15 → 30 → 45 → 60 min → end of song → off)
 //!  Ctrl+Alt+C      lyric card of the line being sung (Pictures\Glowtune)
 //!  Ctrl+Alt+O      Settings ("options"; again closes it)
+//!  Ctrl+Alt+G      game mode on / off
+//!  Ctrl+Alt+W      desktop scene: as your wallpaper ↔ behind your windows
+//!  Ctrl+Alt+E      move (edit) the wallpaper scene's lyrics and clock (again = done)
 //!  Ctrl+Alt+, / .  lyrics later / earlier (0.25 s; hold to repeat)
 //!  Ctrl+Alt+T      lyrics timing back to 0 s ("sync")
 //! ```
@@ -39,9 +42,12 @@ enum Action {
     Lyrics,
     Player,
     Scene,
+    SceneLayer,
+    SceneArrange,
     Sleep,
     Card,
     Settings,
+    GameMode,
     LyricsLater,
     LyricsEarlier,
     LyricsSync,
@@ -76,7 +82,7 @@ const fn key(vk: u32, name: &'static str, action: Action, label: &'static str) -
     }
 }
 
-const KEYS: [Key; 24] = [
+const KEYS: [Key; 27] = [
     key(VK_SPACE, "Space", Action::PlayPause, "Play / pause"),
     key(VK_RIGHT, "→", Action::Next, "Next song"),
     key(VK_LEFT, "←", Action::Previous, "Previous song"),
@@ -96,9 +102,22 @@ const KEYS: [Key; 24] = [
         "Show / hide the mini player",
     ),
     key(b'D' as u32, "D", Action::Scene, "Desktop scene on / off"),
+    key(
+        b'W' as u32,
+        "W",
+        Action::SceneLayer,
+        "Desktop scene: as your wallpaper / behind your windows",
+    ),
+    key(
+        b'E' as u32,
+        "E",
+        Action::SceneArrange,
+        "Edit the wallpaper: move and style its lyrics and clock",
+    ),
     key(b'S' as u32, "S", Action::Sleep, "Sleep timer"),
     key(b'C' as u32, "C", Action::Card, "Lyric card of this line"),
     key(b'O' as u32, "O", Action::Settings, "Open / close Settings"),
+    key(b'G' as u32, "G", Action::GameMode, "Game mode on / off"),
     Key {
         repeat: true,
         ..key(VK_OEM_COMMA, ",", Action::LyricsLater, "Lyrics later")
@@ -433,6 +452,40 @@ fn run_action(app: &AppHandle, action: Action) {
                 };
                 osd::show(&app, Toast::new("scene", text));
             }
+            // Switches where the scene sits (and turns it on if it was off).
+            Action::SceneLayer => {
+                let wallpaper = crate::current_settings(&app).stage_layer != "wallpaper";
+                crate::update_settings(&app, |s| {
+                    s.stage_enabled = true;
+                    s.stage_layer = if wallpaper { "wallpaper" } else { "window" }.to_string();
+                });
+                let text = if wallpaper {
+                    "Desktop scene: as your wallpaper"
+                } else {
+                    "Desktop scene: behind your windows"
+                };
+                osd::show(&app, Toast::new("scene", text));
+            }
+            // Again while moving = Done.
+            Action::SceneArrange => {
+                let s = crate::current_settings(&app);
+                if crate::stage::is_arranging() {
+                    let _ =
+                        tauri::Emitter::emit_to(&app, crate::stage::STAGE, "stage-arrange", false);
+                } else if s.stage_enabled && s.stage_layer == "wallpaper" {
+                    if let Err(e) = crate::stage::arrange(&app) {
+                        tracing::warn!("desktop scene: {e}");
+                    }
+                } else {
+                    osd::show(
+                        &app,
+                        Toast::new(
+                            "scene",
+                            "Moving works when the scene is your wallpaper (Ctrl+Alt+W)",
+                        ),
+                    );
+                }
+            }
             Action::Sleep => {
                 let next = app
                     .try_state::<crate::sleep::SleepTimer>()
@@ -445,6 +498,8 @@ fn run_action(app: &AppHandle, action: Action) {
             Action::Settings => {
                 crate::toggle_settings(&app);
             }
+            // The note comes from game mode itself, once it has switched.
+            Action::GameMode => crate::game_mode::toggle(&app),
             Action::LyricsLater | Action::LyricsEarlier => {
                 let delta = if action == Action::LyricsEarlier {
                     LYRICS_STEP_MS

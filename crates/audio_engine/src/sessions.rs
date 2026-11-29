@@ -162,6 +162,31 @@ pub fn whisper(
     Ok((sessions.len(), changed))
 }
 
+/// Sessions of `pids` still at a whisper that a crash left behind (Windows
+/// remembers a program's volume, and every WebView2 window shares the same
+/// program): back to full volume. For windows that are never whispered on
+/// purpose (Glowtune's own pages). Returns `(sessions found, fixed)`.
+/// COM must be initialized on the calling thread.
+pub fn undo_leftover_whisper(pids: &[u32]) -> windows::core::Result<(usize, usize)> {
+    let sessions = session_volumes(pids)?;
+    let mut fixed = 0;
+    for (_, volume) in &sessions {
+        // SAFETY: COM calls on a live interface.
+        unsafe {
+            if volume.GetMasterVolume()? < WHISPER * 10.0 {
+                volume.SetMasterVolume(1.0, &GUID::zeroed())?;
+                fixed += 1;
+            }
+        }
+    }
+    Ok((sessions.len(), fixed))
+}
+
+/// Initializes COM (multithreaded) on the calling thread.
+pub fn init_com() -> bool {
+    wasapi::initialize_mta().is_ok()
+}
+
 /// Gives the tree's sessions their normal volume back.
 pub fn restore(pids: &[u32], remembered: &[(u32, f32)]) -> windows::core::Result<()> {
     for (pid, volume) in session_volumes(pids)? {

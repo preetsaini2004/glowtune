@@ -8,6 +8,10 @@
 
 use std::path::{Path, PathBuf};
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use tauri::{AppHandle, Emitter, Manager};
 
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -28,11 +32,52 @@ pub fn request(app: &AppHandle) {
             // the named one draws (else two cards were saved per press).
             let _ = app.emit_to(*label, "make-lyric-card", *label);
         }
+        // Native desktop lyrics can't draw a card: a hidden web lyrics page
+        // does, picking the request up once it has loaded.
+        None if crate::current_settings(app).lyrics_on_desktop
+            && crate::native_lyrics::wanted(app) =>
+        {
+            PENDING.store(true, Ordering::Relaxed);
+            if let Ok(mut until) = DRAWING_UNTIL.lock() {
+                *until = Some(Instant::now() + Duration::from_secs(15));
+            }
+            match app.get_webview_window(crate::LYRICS) {
+                Some(_) => {
+                    let _ = app.emit_to(crate::LYRICS, "make-lyric-card", crate::LYRICS);
+                    PENDING.store(false, Ordering::Relaxed);
+                }
+                None => {
+                    if let Err(e) = crate::lyrics_window(app) {
+                        tracing::warn!("lyric card window: {e}");
+                    }
+                }
+            }
+        }
         None => crate::osd::show(
             app,
             crate::osd::Toast::new("card", "Turn on the scene, desktop lyrics or player first"),
         ),
     }
+}
+
+/// A card asked for while no web window could draw it (native lyrics).
+static PENDING: AtomicBool = AtomicBool::new(false);
+/// Keeps the hidden web lyrics page alive while it draws that card.
+static DRAWING_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// A hidden web lyrics page is drawing a card: don't close it yet.
+pub fn drawing() -> bool {
+    DRAWING_UNTIL
+        .lock()
+        .ok()
+        .and_then(|u| *u)
+        .is_some_and(|t| Instant::now() < t)
+}
+
+/// The lyrics page asks once it's ready: was a card requested for it?
+#[tauri::command]
+pub fn take_card_request() -> bool {
+    PENDING.swap(false, Ordering::Relaxed)
 }
 
 /// "%41rtist%20-%20Title" → "Artist - Title" (the header is URI-encoded).

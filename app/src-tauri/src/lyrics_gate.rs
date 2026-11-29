@@ -9,9 +9,15 @@
 //! Hiding the window (not just making it transparent) matters over games: a
 //! visible topmost window over a borderless game can cost frames and latency.
 //! While nothing plays, the thread just waits: no polling.
+//!
+//! The gate also owns the window's life: it's made when there's something to
+//! show and destroyed after DROP_AFTER hidden (paused, a game in front, no
+//! synced lyrics). A hidden web window keeps WebView2's browser, GPU and page
+//! processes alive (~100 MB+); the grace period keeps a quick Alt-Tab from
+//! restarting them.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -19,6 +25,8 @@ use crate::LYRICS;
 use crate::lyrics_service::LyricsService;
 
 const RECHECK: Duration = Duration::from_millis(500);
+/// How long the lyrics window may stay hidden before it's destroyed.
+const DROP_AFTER: Duration = Duration::from_secs(90);
 
 enum Msg {
     Playing(bool),
@@ -36,23 +44,31 @@ impl LyricsGate {
             .name("glowtune-lyrics-gate".into())
             .spawn(move || {
                 let mut playing = false;
+                let mut hidden_since: Option<Instant> = None;
                 loop {
-                    let msg = if playing {
-                        match rx.recv_timeout(RECHECK) {
+                    // Wake for the 500 ms checks while playing, and to drop a
+                    // hidden window once its grace period is over.
+                    let drop_in = hidden_since.map(|t| DROP_AFTER.saturating_sub(t.elapsed()));
+                    let wait = match (playing, drop_in) {
+                        (true, Some(d)) => Some(d.min(RECHECK)),
+                        (true, None) => Some(RECHECK),
+                        (false, d) => d,
+                    };
+                    let msg = match wait {
+                        Some(w) => match rx.recv_timeout(w) {
                             Ok(m) => Some(m),
                             Err(RecvTimeoutError::Timeout) => None,
                             Err(RecvTimeoutError::Disconnected) => return,
-                        }
-                    } else {
-                        match rx.recv() {
+                        },
+                        None => match rx.recv() {
                             Ok(m) => Some(m),
                             Err(_) => return,
-                        }
+                        },
                     };
                     if let Some(Msg::Playing(p)) = msg {
                         playing = p;
                     }
-                    apply(&app, playing);
+                    apply(&app, playing, &mut hidden_since);
                 }
             })
             .expect("spawn lyrics gate");
@@ -72,14 +88,34 @@ impl LyricsGate {
 /// "Move lyrics" mode: the window stays visible (with a sample line) until Done.
 pub static MOVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn apply(app: &AppHandle, playing: bool) {
-    let Some(window) = app.get_webview_window(LYRICS) else {
+fn apply(app: &AppHandle, playing: bool, hidden_since: &mut Option<Instant>) {
+    let enabled = app
+        .try_state::<crate::AppSettings>()
+        .and_then(|s| s.current.lock().ok().map(|s| s.lyrics_on_desktop))
+        .unwrap_or(false);
+    let moving = MOVING.load(std::sync::atomic::Ordering::Relaxed);
+    if !enabled {
         // Desktop lyrics are off: nothing is hidden, nothing to explain.
+        *hidden_since = None;
         set_hint(app, None);
+        native_ui::hide_lyrics();
+        // A web window left from "Move lyrics" (or a finished lyric card)
+        // goes too: it stayed on screen after Done while they were off.
+        if !moving
+            && !crate::card::drawing()
+            && let Some(w) = app.get_webview_window(LYRICS)
+        {
+            let _ = w.destroy();
+        }
         return;
-    };
-    if MOVING.load(std::sync::atomic::Ordering::Relaxed) {
-        let _ = window.show();
+    }
+    if moving {
+        // The web window shows the mover; the native one steps aside.
+        native_ui::hide_lyrics();
+        *hidden_since = None;
+        if let Some(w) = app.get_webview_window(LYRICS) {
+            let _ = w.show();
+        }
         return;
     }
     let synced = app
@@ -102,7 +138,9 @@ fn apply(app: &AppHandle, playing: bool) {
         .unwrap_or(false);
     let covered = !over_fullscreen && main_screen_covered(app);
     let player_full = !covered && player_fills_main_screen(app);
-    let want = playing && synced && !scene_has_lyrics && !covered && !player_full;
+    // The welcome intro is full screen and shows its own lyrics.
+    let welcome = crate::welcome::is_open(app);
+    let want = playing && synced && !scene_has_lyrics && !covered && !player_full && !welcome;
     // Why they're hidden, so it can be said (Settings, a one-time toast).
     let status = app
         .try_state::<std::sync::Arc<LyricsService>>()
@@ -135,11 +173,56 @@ fn apply(app: &AppHandle, playing: bool) {
             _ => None,
         },
     );
-    let shown = window.is_visible().unwrap_or(false);
-    if want != shown {
-        let result = if want { window.show() } else { window.hide() };
-        if let Err(e) = result {
+    // Native lyrics (beta): same decision, drawn without a browser.
+    if crate::native_lyrics::wanted(app) {
+        *hidden_since = None;
+        if crate::native_lyrics::send(app, want) {
+            // No web window alongside, unless it's drawing a lyric card.
+            if !crate::card::drawing()
+                && let Some(w) = app.get_webview_window(LYRICS)
+            {
+                let _ = w.destroy();
+            }
+            return;
+        }
+        // Native drawing failed: the web window takes over below.
+    }
+    native_ui::hide_lyrics();
+    let window = app.get_webview_window(LYRICS);
+    if want {
+        *hidden_since = None;
+        let window = match window {
+            Some(w) => w,
+            None => match crate::lyrics_window(app) {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!("lyrics window: {e}");
+                    return;
+                }
+            },
+        };
+        if !window.is_visible().unwrap_or(false)
+            && let Err(e) = window.show()
+        {
             tracing::warn!("lyrics window: {e}");
+        }
+        return;
+    }
+    let Some(window) = window else {
+        *hidden_since = None;
+        return;
+    };
+    if window.is_visible().unwrap_or(false) {
+        if let Err(e) = window.hide() {
+            tracing::warn!("lyrics window: {e}");
+        }
+        *hidden_since = Some(Instant::now());
+    } else {
+        let since = *hidden_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= DROP_AFTER {
+            // Hidden long enough: let the browser processes go.
+            let _ = window.destroy();
+            *hidden_since = None;
         }
     }
 }

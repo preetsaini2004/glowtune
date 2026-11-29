@@ -4,8 +4,16 @@
 //!  hub: TrackChanged ─► on_track ─► disk cache? ──yes──► emit "lyrics"
 //!                                      │ no
 //!                                      ▼
-//!                                   LRCLIB (async) ─► cache ─► emit "lyrics"
+//!                                   LRCLIB (async) ─► synced? ─yes─► cache ─► emit "lyrics"
+//!                                                       │ no (plain or nothing)
+//!                                                       ▼
+//!               Spotify (its window, that song) + NetEase + KuGou side by side
+//!               (~5 s each) ─► first synced one in that order, else LRCLIB's
+//!               plain, else "none"
 //! ```
+//! "More lyrics sources" (Settings → Lyrics) switches the second step; it's on
+//! by default except in the Store copy. "Not found" is only saved when every
+//! source answered: after a network error the next play asks again.
 //! Each request gets a generation number; a slow answer for a song you've
 //! already skipped is dropped instead of overwriting the new song's lyrics.
 
@@ -14,7 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lyrics::{CacheEntry, CachedLyrics, LrclibClient, LyricsCache};
+use lyrics::{CacheEntry, CachedLyrics, LrclibClient, LyricsCache, MoreSources};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -44,6 +52,31 @@ pub struct LyricsView {
     pub lines: Vec<LineView>,
     /// Per-song timing nudge; positive shows lyrics earlier.
     pub offset_ms: i64,
+    /// Where they came from, for Settings: "LRCLIB", "NetEase", "KuGou",
+    /// "Spotify", "this PC"; empty while loading or when there are none.
+    pub source: &'static str,
+}
+
+/// A cache entry's source as the user reads it.
+fn source_name(source: &str) -> &'static str {
+    match source {
+        "lrclib" | "lrclib+" => "LRCLIB",
+        "netease" => "NetEase",
+        "kugou" => "KuGou",
+        "spotify" => "Spotify",
+        "local" => "this PC",
+        _ => "",
+    }
+}
+
+/// "More lyrics sources" is on (the setting, or the default for this copy).
+pub fn more_enabled(app: &AppHandle) -> bool {
+    crate::current_settings(app)
+        .more_lyrics_sources
+        .unwrap_or_else(|| {
+            app.try_state::<crate::update::Updates>()
+                .is_none_or(|u| u.view().channel != crate::update::Channel::Store)
+        })
 }
 
 impl LyricsView {
@@ -52,6 +85,7 @@ impl LyricsView {
             status,
             lines: Vec::new(),
             offset_ms: 0,
+            source: "",
         }
     }
 
@@ -75,6 +109,7 @@ impl LyricsView {
                 };
             }
         };
+        let source = source_name(&entry.source);
         Self {
             status,
             lines: parsed
@@ -94,6 +129,7 @@ impl LyricsView {
                 })
                 .collect(),
             offset_ms: entry.offset_ms,
+            source,
         }
     }
 }
@@ -115,6 +151,7 @@ const MAX_OFFSET_MS: i64 = 10_000;
 
 pub struct LyricsService {
     client: Option<LrclibClient>,
+    more: Option<MoreSources>,
     cache: Option<LyricsCache>,
     generation: AtomicU64,
     /// Cache key of the current song, and what's on screen.
@@ -128,11 +165,15 @@ impl LyricsService {
         let client = LrclibClient::new()
             .map_err(|e| tracing::error!("lyrics client: {e}"))
             .ok();
+        let more = MoreSources::new()
+            .map_err(|e| tracing::warn!("more lyrics sources: {e}"))
+            .ok();
         let cache = LyricsCache::new(cache_dir)
             .map_err(|e| tracing::warn!("lyrics cache off: {e}"))
             .ok();
         Self {
             client,
+            more,
             cache,
             generation: AtomicU64::new(0),
             current: Mutex::new((None, LyricsView::empty("none"))),
@@ -195,9 +236,41 @@ impl LyricsService {
         }
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
 
+        let more = self.more.clone().filter(|_| more_enabled(app));
         if let Some(entry) = self.cache.as_ref().and_then(|c| c.get(&key)) {
             self.showing(&key, &entry);
-            self.publish(app, Some(key), LyricsView::from_entry(&entry));
+            self.publish(app, Some(key.clone()), LyricsView::from_entry(&entry));
+            // Only unsynced lyrics from LRCLIB, saved before the other
+            // sources were asked: ask them once now.
+            if let (CachedLyrics::Plain(_), "lrclib", Some(more)) =
+                (&entry.lyrics, entry.source.as_str(), more)
+            {
+                let (this, app) = (self.clone(), app.clone());
+                let (title, artist) = (title.to_owned(), artist.to_owned());
+                tauri::async_runtime::spawn(async move {
+                    let found = elsewhere(&app, &more, &title, &artist, duration).await;
+                    let entry = match found {
+                        Elsewhere::Found(f) => CacheEntry {
+                            lyrics: CachedLyrics::Synced(f.lrc),
+                            offset_ms: entry.offset_ms,
+                            source: f.source.into(),
+                        },
+                        Elsewhere::Missed => CacheEntry {
+                            source: "lrclib+".into(),
+                            ..entry
+                        },
+                        Elsewhere::Failed => return,
+                    };
+                    this.store(&key, &entry);
+                    if this.generation.load(Ordering::SeqCst) == generation
+                        && matches!(entry.lyrics, CachedLyrics::Synced(_))
+                    {
+                        tracing::info!("lyrics for {title}: synced from {}", entry.source);
+                        this.showing(&key, &entry);
+                        this.publish(&app, Some(key), LyricsView::from_entry(&entry));
+                    }
+                });
+            }
             return;
         }
         self.publish(app, Some(key.clone()), LyricsView::empty("loading"));
@@ -217,37 +290,49 @@ impl LyricsService {
             let result = client
                 .find(&title, &artist, album.as_deref(), duration)
                 .await;
-            let lyrics = match result {
-                Ok(Some(r)) if r.instrumental => CachedLyrics::Instrumental,
+            let not_found = || CachedLyrics::NotFound {
+                checked_unix: unix_now(),
+            };
+            let (lyrics, mut failed) = match result {
+                Ok(Some(r)) if r.instrumental => (CachedLyrics::Instrumental, false),
                 Ok(Some(r)) => match (r.synced_lyrics, r.plain_lyrics) {
-                    (Some(s), _) if !s.trim().is_empty() => CachedLyrics::Synced(s),
-                    (_, Some(p)) if !p.trim().is_empty() => CachedLyrics::Plain(p),
-                    _ => CachedLyrics::NotFound {
-                        checked_unix: unix_now(),
-                    },
+                    (Some(s), _) if !s.trim().is_empty() => (CachedLyrics::Synced(s), false),
+                    (_, Some(p)) if !p.trim().is_empty() => (CachedLyrics::Plain(p), false),
+                    _ => (not_found(), false),
                 },
-                Ok(None) => CachedLyrics::NotFound {
-                    checked_unix: unix_now(),
-                },
+                Ok(None) => (not_found(), false),
                 Err(e) => {
-                    // Network trouble: show nothing, don't cache, retry next time.
                     tracing::warn!("lyrics lookup failed for {title}: {e}");
-                    if this.generation.load(Ordering::SeqCst) == generation {
-                        this.publish(&app, Some(key), LyricsView::empty("none"));
-                    }
-                    return;
+                    (not_found(), true)
                 }
             };
-            let entry = CacheEntry {
+            let mut entry = CacheEntry {
                 lyrics,
                 offset_ms: 0,
-                source: "lrclib".into(),
+                source: if more.is_some() { "lrclib+" } else { "lrclib" }.into(),
             };
-            if let Some(cache) = &this.cache
-                && let Err(e) = cache.put(&key, &entry)
+            // No synced lyrics on LRCLIB: the other places.
+            if let (CachedLyrics::Plain(_) | CachedLyrics::NotFound { .. }, Some(more)) =
+                (&entry.lyrics, &more)
             {
-                tracing::warn!("lyrics cache write: {e}");
+                match elsewhere(&app, more, &title, &artist, duration).await {
+                    Elsewhere::Found(f) => {
+                        entry.lyrics = CachedLyrics::Synced(f.lrc);
+                        entry.source = f.source.into();
+                        failed = false;
+                    }
+                    Elsewhere::Missed => {}
+                    Elsewhere::Failed => failed = true,
+                }
             }
+            if failed && matches!(entry.lyrics, CachedLyrics::NotFound { .. }) {
+                // Network trouble: show nothing, don't cache, retry next time.
+                if this.generation.load(Ordering::SeqCst) == generation {
+                    this.publish(&app, Some(key), LyricsView::empty("none"));
+                }
+                return;
+            }
+            this.store(&key, &entry);
             if this.generation.load(Ordering::SeqCst) == generation {
                 let view = LyricsView::from_entry(&entry);
                 tracing::info!(
@@ -331,6 +416,14 @@ impl LyricsService {
         view.offset_ms = 0;
         self.publish(app, Some(key.clone()), view);
         Some((key, had))
+    }
+
+    fn store(&self, key: &str, entry: &CacheEntry) {
+        if let Some(cache) = &self.cache
+            && let Err(e) = cache.put(key, entry)
+        {
+            tracing::warn!("lyrics cache write: {e}");
+        }
     }
 
     /// Remembers which lyrics are on screen for the song `key`.
@@ -448,6 +541,61 @@ fn pick_version<'a>(
         })
 }
 
+/// What the other places said.
+enum Elsewhere {
+    Found(lyrics::Found),
+    /// Every place answered: no synced lyrics.
+    Missed,
+    /// Nothing found, and at least one place couldn't be asked.
+    Failed,
+}
+
+/// Spotify, NetEase and KuGou, asked side by side. Spotify's answer first
+/// (it's the very recording playing), then NetEase, then KuGou.
+async fn elsewhere(
+    app: &AppHandle,
+    more: &MoreSources,
+    title: &str,
+    artist: &str,
+    duration: Option<Duration>,
+) -> Elsewhere {
+    let query = lyrics::clean_query(title, artist);
+    let (spotify, netease, kugou) = tokio::join!(
+        crate::spotify_lyrics::find(app, title),
+        more.netease(&query, duration),
+        more.kugou(&query, duration)
+    );
+    let mut failed = false;
+    match spotify {
+        Some(Ok(Some(lrc))) => {
+            return Elsewhere::Found(lyrics::Found {
+                lrc,
+                source: "spotify",
+            });
+        }
+        Some(Err(e)) => {
+            tracing::warn!("lyrics: spotify for {title}: {e}");
+            failed = true;
+        }
+        Some(Ok(None)) | None => {}
+    }
+    for (name, answer) in [("netease", netease), ("kugou", kugou)] {
+        match answer {
+            Ok(Some(found)) => return Elsewhere::Found(found),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("lyrics: {name} for {title}: {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        Elsewhere::Failed
+    } else {
+        Elsewhere::Missed
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -481,6 +629,7 @@ impl LyricsService {
                 status: "synced",
                 lines,
                 offset_ms: 0,
+                source: "",
             },
         );
     }

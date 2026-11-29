@@ -26,6 +26,7 @@
   import MusicBrowser from "$lib/MusicBrowser.svelte";
   import UpNext from "$lib/UpNext.svelte";
   import { saveLyricCard } from "$lib/lyricCard";
+  import { LYRICS, CLOCKS, WALLS, type Choice } from "$lib/sceneLooks";
 
   type LyricsStyle = "flow" | "bold" | "karaoke" | "outline" | "sticker" | "stars" | "depth" | "rain" | "orbit";
   type Settings = SceneSettings & { stageEnabled: boolean; stageLyricsStyle: LyricsStyle };
@@ -40,13 +41,65 @@
   ];
 
   const primary = new URLSearchParams(location.search).get("primary") !== "0";
+  // As your wallpaper (stage.rs): under the desktop icons, nothing clickable.
+  // Only the background, clock and lyrics show; the rest is hidden in place
+  // (not removed), so the lyrics and clock start from their usual spots. The
+  // wallpaper keeps its own layout (LAYOUT_KEY), apart from the app's.
+  // "Move lyrics and clock" in Settings lifts the scene out with the layout
+  // editor on; Done puts it back.
+  const asWallpaper = new URLSearchParams(location.search).get("wallpaper") === "1";
+  let arranging = $state(false);
+  // Where the layout is kept: the app and the wallpaper each have their own.
+  const LAYOUT_KEY = asWallpaper ? "glowtune.layout.wallpaper" : "glowtune.layout";
   const lyr = new LyricsFollower();
   let settings = $state<Settings | null>(null);
+  // The wallpaper's own styles (lyrics, clock, background), picked in the
+  // style panel while moving its lyrics and clock. Until a first pick it shows
+  // the app's; that pick copies all three, so none of them stays linked.
+  // (Presets and the scene menu change the app's styles, not these.)
+  type WallLook = { stageLyricsStyle: string; stageClockStyle: string; stageWallpaper: string };
+  const LOOK_KEY = "glowtune.look.wallpaper";
+  let wallLook = $state<WallLook | null>(asWallpaper ? loadWallLook() : null);
+  /** The styles this page draws with: the settings, with the wallpaper's own on top. */
+  const styles = $derived(settings && wallLook ? ({ ...settings, ...wallLook } as Settings) : settings);
+  const LOOK_GROUPS: { key: keyof WallLook; name: string; list: Choice[] }[] = [
+    { key: "stageLyricsStyle", name: "Lyrics", list: LYRICS },
+    { key: "stageClockStyle", name: "Clock", list: CLOCKS },
+    { key: "stageWallpaper", name: "Background", list: WALLS },
+  ];
+  function loadWallLook(): WallLook | null {
+    try {
+      const v = JSON.parse(localStorage.getItem(LOOK_KEY) ?? "null");
+      const ok = v && ["stageLyricsStyle", "stageClockStyle", "stageWallpaper"].every((k) => typeof v[k] === "string");
+      return ok ? v : null;
+    } catch {
+      return null;
+    }
+  }
+  function setWallLook(key: keyof WallLook, id: string) {
+    if (!styles) return;
+    wallLook = {
+      stageLyricsStyle: styles.stageLyricsStyle,
+      stageClockStyle: styles.stageClockStyle,
+      stageWallpaper: styles.stageWallpaper,
+      [key]: id,
+    };
+    try {
+      localStorage.setItem(LOOK_KEY, JSON.stringify(wallLook));
+    } catch {}
+  }
+  function useAppStyles() {
+    wallLook = null;
+    try {
+      localStorage.removeItem(LOOK_KEY);
+    } catch {}
+  }
   let covered = $state(false);
   let full = $state(false);
   // Lyrics view: lyrics on the left, video/art on the right, info in the corner.
   // Independent of full screen (that one only lifts the scene over everything).
-  let cinema = $state(loadCinema());
+  // (The lyrics view has its own layout and controls: not as the wallpaper.)
+  let cinema = $state(!asWallpaper && loadCinema());
   // The lyrics view's own layout (separate from the scene's blocks): which side
   // the lyrics sit on and how big they are.
   type CineSide = "left" | "center" | "right";
@@ -82,6 +135,13 @@
       return false;
     }
   }
+  // Arranging the wallpaper ended (Done, Esc or E): back into the desktop.
+  $effect(() => {
+    if (arranging && !editing) {
+      arranging = false;
+      invoke("stage_arranged").catch(() => {});
+    }
+  });
   // ── Your layout ───────────────────────────────────────────────────────
   // Every block (clock, album card, lyrics, recently played, dock) can be
   // dragged anywhere and resized while "Edit layout" is on. Stored as an offset
@@ -107,7 +167,9 @@
 
   function loadLayout(): Partial<Record<Block, Pos>> {
     try {
-      const saved: Partial<Record<Block, Pos>> = JSON.parse(localStorage.getItem("glowtune.layout") ?? "{}");
+      // The wallpaper keeps its own layout; its first one starts from the app's.
+      const raw = localStorage.getItem(LAYOUT_KEY) ?? (asWallpaper ? localStorage.getItem("glowtune.layout") : null);
+      const saved: Partial<Record<Block, Pos>> = JSON.parse(raw ?? "{}");
       // Older saves could hold only a width or only a height: drop those half
       // sizes (positions stay) so blocks never get stuck half-sized.
       for (const p of Object.values(saved)) {
@@ -123,7 +185,7 @@
   }
   function saveLayout() {
     try {
-      localStorage.setItem("glowtune.layout", JSON.stringify(layout));
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
     } catch {}
   }
   function pos(id: Block): Pos {
@@ -268,7 +330,7 @@
   const position = $derived(scrubbing ?? np.positionAt(now));
   const progress = $derived(duration ? Math.min(1, position / duration) : 0);
   const showLyrics = $derived((settings?.stageLyrics ?? true) && lyr.synced);
-  const lyricsStyle = $derived<LyricsStyle>(settings?.stageLyricsStyle ?? "bold");
+  const lyricsStyle = $derived((styles?.stageLyricsStyle ?? "bold") as LyricsStyle);
 
   const timeParts = $derived(splitTime(clock));
   const dateText = $derived(
@@ -322,6 +384,16 @@
     const offs = [
       getCurrentWindow().listen<boolean>("stage-covered", (e) => (covered = e.payload)),
       getCurrentWindow().listen<boolean>("stage-fullscreen", (e) => (full = e.payload)),
+      // true: Settings or Ctrl+Alt+E brought it out; false: Ctrl+Alt+E again = Done.
+      getCurrentWindow().listen<boolean>("stage-arrange", (e) => {
+        if (!e.payload) {
+          editing = false;
+          return;
+        }
+        arranging = true;
+        cinema = false;
+        editing = true;
+      }),
       listen<HistoryItem[]>("np-history", (e) => (history = e.payload)),
       listen<Settings>("settings", (e) => (settings = e.payload)),
       listen<{ layout: SavedLayout | null }>("scene-preset", (e) => restoreLayout(e.payload.layout)),
@@ -337,6 +409,11 @@
       })
       .catch(() => {});
     invoke<Settings>("get_settings").then((s) => (settings = s));
+    // A pick on the main screen's wallpaper reaches the other screens too.
+    const lookChanged = (e: StorageEvent) => {
+      if (asWallpaper && e.key === LOOK_KEY) wallLook = loadWallLook();
+    };
+    addEventListener("storage", lookChanged);
     invoke<HistoryItem[]>("get_history").then((h) => (history = h));
 
     // The clock wakes once a minute, on the minute.
@@ -350,6 +427,7 @@
     return () => {
       stopLyrics();
       clearTimeout(tick);
+      removeEventListener("storage", lookChanged);
       offs.forEach((p) => p.then((f) => f()));
     };
   });
@@ -358,12 +436,12 @@
   // The song's video plays muted behind everything, following the song:
   // paused with it, hidden-and-paused when the scene is covered, and nudged
   // back in sync only when it drifts (seeking a video is not free).
-  const wantVideo = $derived(settings?.stageWallpaper === "video");
-  const wantSilk = $derived(settings?.stageWallpaper === "silk");
-  const wantDots = $derived(settings?.stageWallpaper === "dots");
+  const wantVideo = $derived(styles?.stageWallpaper === "video");
+  const wantSilk = $derived(styles?.stageWallpaper === "silk");
+  const wantDots = $derived(styles?.stageWallpaper === "dots");
   const SHADER_WALLS = ["water", "frost", "mosaic", "halftone"];
-  const wantCover = $derived(settings?.stageWallpaper === "cover");
-  const wantWater = $derived(SHADER_WALLS.includes(settings?.stageWallpaper ?? ""));
+  const wantCover = $derived(styles?.stageWallpaper === "cover");
+  const wantWater = $derived(SHADER_WALLS.includes(styles?.stageWallpaper ?? ""));
   // A big copy of the cover (Windows only gives a 150 px thumbnail): the
   // album card and the Water wallpaper show it; the small one until then.
   let bigArt = $state<string | null>(null);
@@ -653,6 +731,7 @@
   class:size-compact={cinema && cineSize === "compact"}
   class:size-large={cinema && cineSize === "large"}
   class:editing
+  class:as-wallpaper={asWallpaper}
   class:has-recent={primary && (settings?.stageRecent ?? true)}
   class:has-upcoming={primary && (settings?.stageUpcoming ?? true)}
   style:--c1={palette[0]}
@@ -670,7 +749,7 @@
       {/key}
     {/if}
     {#if wantWater && !videoId}
-      <ArtWall src={artSrc} running={motion} beat={settings?.stageBeat ?? true} look={(settings?.stageWallpaper ?? "water") as Look} />
+      <ArtWall src={artSrc} running={motion} beat={settings?.stageBeat ?? true} look={(styles?.stageWallpaper ?? "water") as Look} />
     {/if}
     {#if wantDots && !videoId}
       <DotWall colors={palette} src={artSrc} running={motion} beat={settings?.stageBeat ?? true} />
@@ -728,7 +807,7 @@
   </div>
 
   {#if settings?.stageClock ?? true}
-    <header class="clock {settings?.stageClockStyle ?? 'outline'}" style:translate={moveOf("clock")} style:scale={scaleOf("clock")} style:width={widthOf("clock")} style:height={heightOf("clock")} class:wset={!cinema && !!layout.clock?.w} class:hset={!cinema && !!layout.clock?.h} class:sel={editing && selected === "clock"}>
+    <header class="clock {styles?.stageClockStyle ?? 'outline'}" style:translate={moveOf("clock")} style:scale={scaleOf("clock")} style:width={widthOf("clock")} style:height={heightOf("clock")} class:wset={!cinema && !!layout.clock?.w} class:hset={!cinema && !!layout.clock?.h} class:sel={editing && selected === "clock"}>
       {@render grip("clock")}
       <p class="date">{dateText}</p>
       <svg class="face" viewBox="0 0 1000 360" role="img" aria-label={`${timeParts.time} ${timeParts.suffix}`}>
@@ -874,6 +953,24 @@
     </div>
   {/if}
 
+  {#if primary && editing && asWallpaper && arranging}
+    <!-- The wallpaper's own styles, next to moving its lyrics and clock. -->
+    <div class="lookbar glass" role="group" aria-label="Wallpaper style">
+      {#each LOOK_GROUPS as g (g.key)}
+        <div class="look" role="radiogroup" aria-label={g.name}>
+          <h3>{g.name}</h3>
+          <div class="chips">
+            {#each g.list as c (c.id)}
+              <button role="radio" aria-checked={styles?.[g.key] === c.id} class:on={styles?.[g.key] === c.id} onclick={() => setWallLook(g.key, c.id)}>{c.name}</button>
+            {/each}
+          </div>
+        </div>
+      {/each}
+      <p class="note">{wallLook ? "Only the wallpaper uses these." : "These are the app's styles for now. What you pick here is the wallpaper's own."}</p>
+      {#if wallLook}<button class="match" onclick={useAppStyles}>Use the app's styles</button>{/if}
+    </div>
+  {/if}
+
   {#if cinema}
     {#if primary}
     <nav class="toolbar" aria-label="Scene">
@@ -979,6 +1076,20 @@
 </main>
 
 <style>
+  /* As your wallpaper: hidden in place, so the clock and lyrics don't move. */
+  .as-wallpaper .card,
+  .as-wallpaper > .recent,
+  .as-wallpaper > .dock,
+  .as-wallpaper > .toolbar,
+  .as-wallpaper > .corner,
+  .as-wallpaper > .panel,
+  .as-wallpaper > .scrim {
+    visibility: hidden;
+  }
+  .as-wallpaper .card,
+  .as-wallpaper .card * {
+    animation: none !important;
+  }
   .scene {
     --glass: rgba(14, 12, 22, 0.46);
     --glass-line: rgba(255, 255, 255, 0.09);
@@ -1831,6 +1942,56 @@
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+  }
+  /* The wallpaper's style panel (while moving its lyrics and clock). */
+  .lookbar {
+    position: absolute !important;
+    z-index: 7 !important;
+    top: 50%;
+    right: 2.2vw;
+    translate: 0 -50%;
+    width: min(300px, calc(100vw - 32px));
+    max-height: 78vh;
+    overflow-y: auto;
+    display: grid;
+    gap: 16px;
+    padding: 16px;
+    border-radius: 18px;
+    font-size: 13px;
+  }
+  .lookbar h3 {
+    margin: 0 0 8px;
+    font-size: 13px;
+    font-weight: 600;
+    opacity: 0.75;
+  }
+  .lookbar .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .lookbar .chips button,
+  .lookbar .match {
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: transparent;
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .lookbar .chips button.on {
+    background: linear-gradient(135deg, var(--c1), var(--c2));
+    border-color: transparent;
+  }
+  .lookbar .match {
+    justify-self: start;
+  }
+  .lookbar .note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 17px;
+    color: rgba(255, 255, 255, 0.55);
   }
   .editbar .done {
     border: 0;

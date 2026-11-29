@@ -6,7 +6,8 @@
 //!  hub ──playing────► Glow::on_playing ─┬─► Overlay::set_playing (fade in / out)
 //!                                       └─► beat thread: start / stop capture
 //!
-//!  beat thread (only while playing):
+//!  beat thread (only while playing, and only while the glow is on screen or
+//!  a wallpaper wants kicks: not for a glow that's off or behind a game):
 //!   LoopbackCapture ─samples─► BeatDetector ─energy (60/s)─► Overlay::set_energy
 //!                                            └─kick (onset)─► on_kick (≤ 8/s, only
 //!                                              while a wallpaper asked: WANT_KICKS)
@@ -25,6 +26,8 @@ use overlay::{Overlay, OverlayConfig};
 const PALETTE_CACHE: usize = 32;
 /// How often the beat thread drains captured audio while playing.
 const BEAT_POLL: Duration = Duration::from_millis(16);
+/// While playing but nobody needs the beat, look again this often.
+const NEEDED_RECHECK: Duration = Duration::from_millis(500);
 /// Kicks closer together than this are one kick (rolls, double hits).
 const KICK_GAP: Duration = Duration::from_millis(120);
 
@@ -108,8 +111,9 @@ impl Glow {
     }
 }
 
-/// Captures system audio only while something plays, and feeds beat energy
-/// to the glow. While paused it blocks on the channel: no capture, no CPU.
+/// Captures system audio only while something plays and something shows the
+/// beat, and feeds beat energy to the glow. While paused it blocks on the
+/// channel: no capture, no CPU.
 fn beat_loop(control: Receiver<bool>, overlay: Arc<Overlay>, on_kick: OnKick) {
     let mut playing = false;
     let mut last_kick = Instant::now();
@@ -118,6 +122,15 @@ fn beat_loop(control: Receiver<bool>, overlay: Arc<Overlay>, on_kick: OnKick) {
             match control.recv() {
                 Ok(p) => playing = p,
                 Err(_) => return,
+            }
+            continue;
+        }
+        if !beat_needed() {
+            // The glow is off or hidden behind a game: no capture until it shows.
+            match control.recv_timeout(NEEDED_RECHECK) {
+                Ok(p) => playing = p,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
             continue;
         }
@@ -140,7 +153,7 @@ fn beat_loop(control: Receiver<bool>, overlay: Arc<Overlay>, on_kick: OnKick) {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => return,
             }
-            if !playing {
+            if !playing || !beat_needed() {
                 overlay.set_energy(0.0);
                 break; // drops `capture` → WASAPI stream stops
             }
@@ -168,4 +181,9 @@ fn beat_loop(control: Receiver<bool>, overlay: Arc<Overlay>, on_kick: OnKick) {
             }
         }
     }
+}
+
+/// Someone shows the beat right now: the glow on screen, or a wallpaper.
+fn beat_needed() -> bool {
+    overlay::lit() || WANT_KICKS.load(Ordering::Relaxed)
 }

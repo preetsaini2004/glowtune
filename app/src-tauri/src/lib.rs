@@ -10,8 +10,11 @@
 
 mod adblock;
 mod card;
+mod discord;
+mod explicit;
 mod feedback;
 mod foreground;
+mod game_mode;
 mod glow;
 mod hires;
 mod hotkeys;
@@ -21,13 +24,17 @@ mod lyrics_gate;
 mod lyrics_listen;
 mod lyrics_service;
 mod music_browser;
+mod native_lyrics;
+mod native_scene;
 mod osd;
 mod presets;
+mod resume;
 mod search;
 mod services;
 mod settings;
 mod sleep;
 mod sound;
+mod spotify_lyrics;
 mod stage;
 mod stats;
 mod store;
@@ -36,6 +43,9 @@ mod theme_service;
 #[cfg(windows)]
 mod thumbbar;
 mod update;
+#[cfg(windows)]
+mod wallpaper_layer;
+mod welcome;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -204,6 +214,13 @@ pub(crate) fn transport(app: AppHandle, action: &'static str) {
         sound.note_command();
     }
     tauri::async_runtime::spawn(async move {
+        // Nothing playing: Play picks up the last song.
+        if action == "playPause" && resume::idle(&app) {
+            if let Err(e) = resume::resume_last(app.clone()).await {
+                tracing::info!("resume: {e}");
+            }
+            return;
+        }
         let shared = app.state::<Arc<Shared>>().inner().clone();
         let web = shared
             .snapshot
@@ -241,6 +258,7 @@ fn keep_owned(mut new: Settings, current: &Settings) -> Settings {
     new.skipped_update.clone_from(&current.skipped_update);
     new.hints_seen.clone_from(&current.hints_seen);
     new.last_seen_version.clone_from(&current.last_seen_version);
+    new.intro_seen = current.intro_seen;
     new
 }
 
@@ -258,6 +276,10 @@ fn save_settings(new: Settings, app: &AppHandle) -> Result<Settings, String> {
         }
         Err(_) => false,
     };
+    // The gate reads the stored settings (native lyrics on/off, look...).
+    if let Some(g) = app.try_state::<lyrics_gate::LyricsGate>() {
+        g.changed();
+    }
     // Lyrics choices ride on the theme: send it again now that they're stored.
     if lyrics_changed {
         apply_theme(app, &app.state::<Arc<ThemeService>>().current());
@@ -379,6 +401,12 @@ fn shown_theme(app: &AppHandle, mut theme: themes::Theme) -> themes::Theme {
     theme
 }
 
+/// Discord is set up in this build (Settings shows its card only then).
+#[tauri::command]
+fn discord_ready() -> bool {
+    !discord::APP_ID.is_empty()
+}
+
 /// Shows a theme everywhere: CSS in all windows, the glow, lyrics placement.
 fn apply_theme(app: &AppHandle, theme: &themes::Theme) {
     let settings = current_settings(app);
@@ -397,6 +425,10 @@ fn apply_theme(app: &AppHandle, theme: &themes::Theme) {
         && let Err(e) = place_lyrics(app, &w)
     {
         tracing::warn!("lyrics window: {e}");
+    }
+    // Native lyrics take the new look from the gate.
+    if let Some(g) = app.try_state::<lyrics_gate::LyricsGate>() {
+        g.changed();
     }
 }
 
@@ -481,9 +513,13 @@ pub(crate) async fn web_player_at(
 #[tauri::command]
 async fn lyrics_move(on: bool, app: AppHandle) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    set_lyrics_visible(&app, true).map_err(|e| e.to_string())?;
-    let Some(w) = app.get_webview_window(LYRICS) else {
-        return Ok(());
+    let w = if on {
+        lyrics_window(&app).map_err(|e| e.to_string())?
+    } else {
+        match app.get_webview_window(LYRICS) {
+            Some(w) => w,
+            None => return Ok(()),
+        }
     };
     lyrics_gate::MOVING.store(on, Ordering::Relaxed);
     w.set_ignore_cursor_events(!on).map_err(|e| e.to_string())?;
@@ -594,6 +630,18 @@ async fn stage_fullscreen(
     stage::set_fullscreen(&app, window.label(), on).map_err(|e| e.to_string())
 }
 
+/// Settings → "Move lyrics and clock": the wallpaper scene comes out to be arranged.
+#[tauri::command]
+async fn stage_arrange(app: AppHandle) -> Result<(), String> {
+    stage::arrange(&app).map_err(|e| e.to_string())
+}
+
+/// The scene's layout editor closed after `stage_arrange`: back to the wallpaper.
+#[tauri::command]
+async fn stage_arranged(app: AppHandle) -> Result<(), String> {
+    stage::arranged(&app).map_err(|e| e.to_string())
+}
+
 /// Snapshot after the scene installs listeners, so initial cover events cannot be missed.
 #[tauri::command]
 async fn get_stage_state(window: tauri::WebviewWindow) -> Result<(bool, bool), String> {
@@ -631,6 +679,7 @@ async fn open_settings_tab(tab: String, app: AppHandle) -> Result<(), String> {
         "lyrics"
             | "scene"
             | "glow"
+            | "game"
             | "sound"
             | "services"
             | "themes"
@@ -681,8 +730,15 @@ fn apply_settings(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
     }
     taskbar::apply(app, &s.taskbar_player)?;
     hotkeys::set_enabled(app, s.hotkeys);
+    // "Turn on game mode by itself" may have changed.
+    if let Some(g) = app.try_state::<game_mode::GameMode>() {
+        g.changed();
+    }
+    if let Some(d) = app.try_state::<discord::Discord>() {
+        d.changed();
+    }
     if s.stage_enabled {
-        stage::show(app, &s.stage_monitor)?;
+        stage::show(app, s)?;
     } else {
         stage::hide(app)?;
     }
@@ -863,6 +919,10 @@ async fn control(
         .ok()
         .and_then(|s| s.track.as_ref().map(|t| t.source == "Web player"))
         .unwrap_or(false);
+    // Nothing playing: Play picks up the last song.
+    if action == "playPause" && resume::idle(&app) {
+        return resume::resume_last(app).await.map(|_| ());
+    }
     // A song change right after this is the user's doing, not the song ending.
     if matches!(action.as_str(), "next" | "previous" | "seek")
         && let Some(sound) = app.try_state::<sound::Sound>()
@@ -988,6 +1048,16 @@ fn show_player(app: &AppHandle) -> tauri::Result<()> {
 
 /// Puts the lyrics window where the theme wants it (physical pixels, primary screen).
 fn place_lyrics(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    match lyrics_spot(app, window.outer_size()?) {
+        Some((x, y)) => window.set_position(tauri::PhysicalPosition::new(x, y)),
+        None => Ok(()),
+    }
+}
+
+/// Top-left (physical px) of a lyrics box of `size` (physical px): your
+/// own spot if it's still on a screen, else where the theme wants it. Shared
+/// by the web window and the native lyrics.
+fn lyrics_spot(app: &AppHandle, size: tauri::PhysicalSize<u32>) -> Option<(i32, i32)> {
     // Your own spot (dragged with "Move lyrics"), if it's still on a screen.
     let saved = app
         .state::<AppSettings>()
@@ -996,7 +1066,7 @@ fn place_lyrics(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
         .ok()
         .and_then(|s| s.lyrics_position);
     if let Some([x, y]) = saved
-        && app.available_monitors()?.iter().any(|m| {
+        && app.available_monitors().ok()?.iter().any(|m| {
             let (p, s) = (m.position(), m.size());
             x >= p.x - 200
                 && y >= p.y - 50
@@ -1004,13 +1074,10 @@ fn place_lyrics(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
                 && y < p.y + s.height as i32 - 50
         })
     {
-        return window.set_position(tauri::PhysicalPosition::new(x, y));
+        return Some((x, y));
     }
-    let Ok(Some(m)) = app.primary_monitor() else {
-        return Ok(());
-    };
+    let m = app.primary_monitor().ok()??;
     let area = m.work_area();
-    let size = window.outer_size()?;
     let margin = (24.0 * m.scale_factor()) as i32;
     let free = area.size.height as i32 - size.height as i32;
     let position = shown_theme(app, app.state::<Arc<ThemeService>>().current())
@@ -1023,9 +1090,12 @@ fn place_lyrics(app: &AppHandle, window: &tauri::WebviewWindow) -> tauri::Result
             themes::LyricsPosition::BottomCenter => free - margin,
         };
     let x = area.position.x + (area.size.width as i32 - size.width as i32) / 2;
-    window.set_position(tauri::PhysicalPosition::new(x, y))
+    Some((x, y))
 }
 
+/// Desktop lyrics on/off. Off destroys the window; on only tells the lyrics
+/// gate, which makes the window when there's something to show (and drops it
+/// again after a while hidden), so no web window waits around while paused.
 fn set_lyrics_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     if !visible {
         if let Some(w) = app.get_webview_window(LYRICS) {
@@ -1033,8 +1103,16 @@ fn set_lyrics_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> {
         }
         return Ok(());
     }
-    if app.get_webview_window(LYRICS).is_some() {
-        return Ok(());
+    if let Some(gate) = app.try_state::<lyrics_gate::LyricsGate>() {
+        gate.changed();
+    }
+    Ok(())
+}
+
+/// The desktop-lyrics window (made hidden if it doesn't exist yet).
+pub(crate) fn lyrics_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    if let Some(w) = app.get_webview_window(LYRICS) {
+        return Ok(w);
     }
     let (w, h) = lyrics_box(app);
     let builder = WebviewWindowBuilder::new(app, LYRICS, WebviewUrl::App("/lyrics".into()))
@@ -1056,10 +1134,7 @@ fn set_lyrics_visible(app: &AppHandle, visible: bool) -> tauri::Result<()> {
     place_lyrics(app, &window)?;
     // Lyrics float over everything but never catch the mouse.
     window.set_ignore_cursor_events(true)?;
-    if let Some(gate) = app.try_state::<lyrics_gate::LyricsGate>() {
-        gate.changed();
-    }
-    Ok(())
+    Ok(window)
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -1130,6 +1205,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .map(|i| i as &dyn tauri::menu::IsMenuItem<tauri::Wry>)
         .collect();
     let sleep = tauri::menu::Submenu::with_items(app, "Sleep timer", true, &sleep_refs)?;
+    let game = CheckMenuItem::with_id(
+        app,
+        "game-mode",
+        "Game mode",
+        true,
+        game_mode::is_active(),
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[
@@ -1139,6 +1222,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &lyrics,
             &move_lyrics,
             &sleep,
+            &game,
             &settings,
             &separator,
             &quit,
@@ -1151,6 +1235,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         *slot = Some(scene.clone());
     }
     let scene_item = scene.clone();
+    game_mode::set_tray_item(game.clone());
 
     let lyrics_item = lyrics.clone();
     let mut tray = TrayIconBuilder::with_id("glowtune")
@@ -1168,6 +1253,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 "stage" => {
                     let on = scene_item.is_checked().unwrap_or(false);
                     update_settings(app, |s| s.stage_enabled = on);
+                    Ok(())
+                }
+                // The check mark follows game mode itself, not the click.
+                "game-mode" => {
+                    game_mode::toggle(app);
                     Ok(())
                 }
                 "move-lyrics" => {
@@ -1278,6 +1368,14 @@ pub fn run() {
             art_response(ctx.app_handle(), &request)
         })
         .invoke_handler(tauri::generate_handler![
+            welcome::open_welcome,
+            welcome::finish_welcome,
+            discord_ready,
+            resume::last_played,
+            resume::resume_last,
+            game_mode::game_mode,
+            game_mode::set_game_mode,
+            welcome::welcome_sound,
             get_state,
             get_lyrics,
             get_shown_theme,
@@ -1302,6 +1400,8 @@ pub fn run() {
             open_search,
             play_on,
             stage_fullscreen,
+            stage_arrange,
+            stage_arranged,
             get_stage_state,
             search_catalog,
             music_browser::get_music_library,
@@ -1338,6 +1438,7 @@ pub fn run() {
             get_volume,
             lyrics_move,
             lyrics_reset_position,
+            card::take_card_request,
             web_player,
             get_history,
             adblock_stats,
@@ -1368,9 +1469,31 @@ pub fn run() {
             let settings = Settings::load(&path);
             app.manage(sound::Sound::new(app.handle().clone(), &settings));
             app.manage(lyrics_gate::LyricsGate::start(app.handle().clone()));
+            app.manage(game_mode::GameMode::start(app.handle().clone()));
+            app.manage(discord::Discord::start(app.handle().clone()));
+            app.manage(resume::Resume::start(app.handle().clone()));
             #[cfg(windows)]
             lyrics_listen::start(app.handle().clone());
             app.manage(stage::StageGate::start(app.handle().clone()));
+            // The native scene's window: closed from the taskbar → scene off;
+            // failed → the web scene takes over.
+            let scene_app = app.handle().clone();
+            native_ui::on_scene_action(move |a| {
+                let app = scene_app.clone();
+                std::thread::spawn(move || match a {
+                    native_ui::SceneAction::Close => {
+                        update_settings(&app, |s| s.stage_enabled = false)
+                    }
+                    native_ui::SceneAction::Failed => {
+                        let s = current_settings(&app);
+                        if s.stage_enabled
+                            && let Err(e) = stage::show(&app, &s)
+                        {
+                            tracing::warn!("desktop scene: {e}");
+                        }
+                    }
+                });
+            });
             app.manage(adblock::AdBlock::start(
                 app.path().app_cache_dir()?.join("filters"),
             ));
@@ -1414,6 +1537,7 @@ pub fn run() {
             hotkeys::start(app.handle(), current_settings(app.handle()).hotkeys);
             update::start(app.handle());
             update::whats_new_on_start(app.handle(), had_settings);
+            welcome::on_start(app.handle());
             show_player(app.handle())?;
             let taskbar_side = app
                 .state::<AppSettings>()
@@ -1424,7 +1548,7 @@ pub fn run() {
             taskbar::apply(app.handle(), &taskbar_side)?;
             set_lyrics_visible(app.handle(), lyrics_on)?;
             if stage_on.0 {
-                stage::show(app.handle(), &stage_on.1)?;
+                stage::show(app.handle(), &current_settings(app.handle()))?;
             }
             let args: Vec<String> = std::env::args().collect();
             handle_args(app.handle(), &args);
@@ -1458,6 +1582,11 @@ pub fn run() {
             && let Some(l) = app.try_state::<stats::Listening>()
         {
             l.flush();
+        }
+        // Wallpaper Engine / Lively, if the scene paused them.
+        #[cfg(windows)]
+        if let RunEvent::Exit = event {
+            wallpaper_layer::resume_others_now();
         }
         // Closing the last window keeps Glowtune running in the tray.
         // Only "Quit" (an explicit exit code) really exits.
